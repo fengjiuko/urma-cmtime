@@ -1,0 +1,20 @@
+cmake_minimum_required(VERSION 3.16)
+project(urma_cmtime LANGUAGES C)
+
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "urma_cmtime requires Linux")
+endif()
+
+find_path(URMA_INCLUDE_DIR urma_api.h PATH_SUFFIXES ub/umdk/urma urma)
+find_library(URMA_LIBRARY NAMES urma PATHS /usr/lib64)
+if(NOT URMA_INCLUDE_DIR OR NOT URMA_LIBRARY)
+    message(FATAL_ERROR "Install the UMDK URMA SDK or set URMA_INCLUDE_DIR and URMA_LIBRARY")
+endif()
+
+add_executable(urma_cmtime src/main.c src/benchmark.c src/control.c src/endpoint.c)
+target_compile_features(urma_cmtime PRIVATE c_std_11)
+target_compile_definitions(urma_cmtime PRIVATE _GNU_SOURCE)
+target_compile_options(urma_cmtime PRIVATE -Wall -Wextra -Wformat=2)
+target_include_directories(urma_cmtime SYSTEM PRIVATE "${URMA_INCLUDE_DIR}")
+target_link_libraries(urma_cmtime PRIVATE "${URMA_LIBRARY}")
+install(TARGETS urma_cmtime RUNTIME DESTINATION bin)

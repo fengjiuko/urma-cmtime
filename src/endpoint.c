@@ -1,0 +1,233 @@
+/* SPDX-License-Identifier: MIT */
+#include "endpoint.h"
+#include "control.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+enum {
+    MESSAGE_SIZE = 8,
+    RECEIVE_CONTEXT = 1,
+    SEND_CONTEXT = 2
+};
+
+static const char client_message[MESSAGE_SIZE] = "client";
+static const char server_message[MESSAGE_SIZE] = "server";
+
+static bool urma_ok(urma_status_t status, const char *operation)
+{
+    if (status == URMA_SUCCESS) {
+        return true;
+    }
+    fprintf(stderr, "%s failed (URMA status %d)\n", operation, (int)status);
+    return false;
+}
+
+bool endpoint_open(struct endpoint *ep, char *device, uint32_t eid_index, uint32_t count)
+{
+    urma_init_attr_t init_attr = {0};
+    ep->initialized = urma_ok(urma_init(&init_attr), "urma_init");
+    if (!ep->initialized) {
+        return false;
+    }
+
+    urma_device_t *dev = urma_get_device_by_name(device);
+    if (dev == NULL) {
+        fprintf(stderr, "URMA device %s was not found\n", device);
+        return false;
+    }
+    if (dev->type != URMA_TRANSPORT_UB || strncmp(dev->name, "udma", 4) != 0) {
+        fprintf(stderr, "Select a native UDMA device (for example udma0)\n");
+        return false;
+    }
+
+    urma_device_attr_t attr = {0};
+    if (!urma_ok(urma_query_device(dev, &attr), "urma_query_device")) {
+        return false;
+    }
+    if ((attr.dev_cap.trans_mode & URMA_TM_RC) == 0 || count > attr.dev_cap.max_jetty) {
+        fprintf(stderr, "%s cannot provide %u RC Jettys (Jetty capacity %u)\n",
+                device, count, attr.dev_cap.max_jetty);
+        return false;
+    }
+
+    /* Match urma_perftest's automatic RTP priority selection. */
+    unsigned int priority = 0;
+    while (priority <= URMA_MAX_PRIORITY && !attr.dev_cap.priority_info[priority].tp_type.bs.rtp) {
+        ++priority;
+    }
+    if (priority > URMA_MAX_PRIORITY) {
+        fprintf(stderr, "%s has no RTP priority\n", device);
+        return false;
+    }
+
+    ep->context = urma_create_context(dev, eid_index);
+    if (ep->context == NULL) {
+        fprintf(stderr, "urma_create_context failed for %s EID index %u (errno %d)\n",
+                device, eid_index, errno);
+        return false;
+    }
+
+    urma_jfc_cfg_t jfc_cfg = {.depth = 2};
+    ep->jfc = urma_create_jfc(ep->context, &jfc_cfg);
+    if (ep->jfc == NULL) {
+        fprintf(stderr, "urma_create_jfc failed (errno %d)\n", errno);
+        return false;
+    }
+
+    urma_jfr_cfg_t jfr_cfg = {
+        .depth = 1,
+        .trans_mode = URMA_TM_RC,
+        .min_rnr_timer = URMA_TYPICAL_MIN_RNR_TIMER,
+        .max_sge = 1,
+        .jfc = ep->jfc
+    };
+    ep->jfr = urma_create_jfr(ep->context, &jfr_cfg);
+    if (ep->jfr == NULL) {
+        fprintf(stderr, "urma_create_jfr failed (errno %d)\n", errno);
+        return false;
+    }
+
+    ep->jetty_cfg = (urma_jetty_cfg_t) {
+        .flag.bs.share_jfr = 1,
+        .jfs_cfg = {
+            .depth = 1,
+            .trans_mode = URMA_TM_RC,
+            .priority = (uint8_t)priority,
+            .max_sge = 1,
+            .max_rsge = 1,
+            .rnr_retry = URMA_TYPICAL_RNR_RETRY,
+            .err_timeout = URMA_TYPICAL_ERR_TIMEOUT,
+            .jfc = ep->jfc
+        },
+        .shared = {.jfr = ep->jfr, .jfc = ep->jfc}
+    };
+    printf("UDMA device %s, EID index %u, RC/RTP priority %u\n", device, eid_index, priority);
+    return true;
+}
+
+bool endpoint_close(struct endpoint *ep)
+{
+    bool ok = true;
+    if (ep->jfr != NULL) {
+        ok = urma_ok(urma_delete_jfr(ep->jfr), "urma_delete_jfr");
+    }
+    if (ep->verify_segment != NULL) {
+        /* Deleting the receive queue first also covers a timed-out posted receive. */
+        if (ok && urma_ok(urma_unregister_seg(ep->verify_segment), "urma_unregister_seg")) {
+            free(ep->verify_buffer);
+        } else {
+            ok = false;
+        }
+    } else {
+        free(ep->verify_buffer);
+    }
+    if (ep->jfc != NULL) {
+        ok = urma_ok(urma_delete_jfc(ep->jfc), "urma_delete_jfc") && ok;
+    }
+    if (ep->context != NULL) {
+        ok = urma_ok(urma_delete_context(ep->context), "urma_delete_context") && ok;
+    }
+    if (ep->initialized) {
+        ok = urma_ok(urma_uninit(), "urma_uninit") && ok;
+    }
+    return ok;
+}
+
+bool endpoint_post_receive(struct endpoint *ep, urma_jetty_t *jetty, bool server)
+{
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size < 2 * MESSAGE_SIZE ||
+        posix_memalign(&ep->verify_buffer, (size_t)page_size, (size_t)page_size) != 0) {
+        fprintf(stderr, "Allocate verification buffer failed\n");
+        return false;
+    }
+
+    memset(ep->verify_buffer, 0, (size_t)page_size);
+    memcpy(ep->verify_buffer, server ? server_message : client_message, MESSAGE_SIZE);
+    urma_seg_cfg_t cfg = {
+        .va = (uintptr_t)ep->verify_buffer,
+        .len = (uint64_t)page_size,
+        .flag.bs.access = URMA_ACCESS_LOCAL_ONLY
+    };
+    ep->verify_segment = urma_register_seg(ep->context, &cfg);
+    if (ep->verify_segment == NULL) {
+        fprintf(stderr, "urma_register_seg failed (errno %d)\n", errno);
+        return false;
+    }
+
+    urma_sge_t sge = {
+        .addr = (uintptr_t)ep->verify_buffer + MESSAGE_SIZE,
+        .len = MESSAGE_SIZE,
+        .tseg = ep->verify_segment
+    };
+    urma_jfr_wr_t wr = {.src = {.sge = &sge, .num_sge = 1}, .user_ctx = RECEIVE_CONTEXT};
+    urma_jfr_wr_t *bad_wr = NULL;
+    return urma_ok(urma_post_jetty_recv_wr(jetty, &wr, &bad_wr), "urma_post_jetty_recv_wr");
+}
+
+bool endpoint_check_message(struct endpoint *ep, urma_jetty_t *jetty, urma_target_jetty_t *target,
+                            bool server, uint32_t timeout_ms)
+{
+    urma_sge_t sge = {
+        .addr = (uintptr_t)ep->verify_buffer,
+        .len = MESSAGE_SIZE,
+        .tseg = ep->verify_segment
+    };
+    urma_jfs_wr_t wr = {
+        .opcode = URMA_OPC_SEND,
+        .flag.bs.complete_enable = 1,
+        .user_ctx = SEND_CONTEXT,
+        .tjetty = target,
+        .send.src = {.sge = &sge, .num_sge = 1}
+    };
+    urma_jfs_wr_t *bad_wr = NULL;
+    if (!urma_ok(urma_post_jetty_send_wr(jetty, &wr, &bad_wr), "urma_post_jetty_send_wr")) {
+        return false;
+    }
+
+    const struct timespec idle = {.tv_nsec = 1000000};
+    const uint64_t deadline = now_ns() + timeout_ms * UINT64_C(1000000);
+    bool sent = false;
+    bool received = false;
+    while (!(sent && received)) {
+        urma_cr_t completion;
+        int count = urma_poll_jfc(ep->jfc, 1, &completion);
+        if (count < 0) {
+            fprintf(stderr, "urma_poll_jfc failed (%d)\n", count);
+            return false;
+        }
+        if (count == 1) {
+            if (completion.status != URMA_CR_SUCCESS) {
+                fprintf(stderr, "Verification completion failed (status %d)\n", completion.status);
+                return false;
+            }
+            if (completion.flag.bs.s_r && completion.user_ctx == RECEIVE_CONTEXT &&
+                completion.completion_len == MESSAGE_SIZE && !received) {
+                received = true;
+            } else if (!completion.flag.bs.s_r && completion.user_ctx == SEND_CONTEXT && !sent) {
+                sent = true;
+            } else {
+                fprintf(stderr, "Unexpected verification completion\n");
+                return false;
+            }
+        } else {
+            if (now_ns() >= deadline) {
+                fprintf(stderr, "Timed out waiting for URMA verification completions\n");
+                return false;
+            }
+            nanosleep(&idle, NULL);
+        }
+    }
+
+    const char *expected = server ? client_message : server_message;
+    if (memcmp((const char *)ep->verify_buffer + MESSAGE_SIZE, expected, MESSAGE_SIZE) != 0) {
+        fprintf(stderr, "URMA verification payload mismatch\n");
+        return false;
+    }
+    return true;
+}
