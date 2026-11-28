@@ -1,0 +1,23 @@
+{
+  "server": {
+    "ssh": "bench-server",
+    "address": "192.0.2.10",
+    "binary": "/opt/urma-cmtime/build/urma_cmtime",
+    "device": "udma0",
+    "eid_index": 0
+  },
+  "client": {
+    "binary": "./build/urma_cmtime",
+    "device": "udma0",
+    "eid_index": 0
+  },
+  "base_port": 18515,
+  "startup_timeout_s": 15,
+  "cmtime_timeout_ms": 30000,
+  "process_timeout_s": 120,
+  "verify": true,
+  "scenarios": [
+    {"name": "idle", "connections": [16, 64, 100, 256], "process_pairs": [1, 2, 4], "repeats": 3},
+    {"name": "write-load", "connections": [16, 64, 100, 256], "process_pairs": [1, 2, 4], "repeats": 3}
+  ]
+}

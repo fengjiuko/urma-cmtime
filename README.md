@@ -49,3 +49,7 @@ cmake --build build -j
 `--verify` 在正式计时结束后新建一对 Jetty，双方各发一个 8 字节消息，检查 SEND 和 RECV 完成项、接收长度与内容。任一阶段失败时，程序尝试回收已取得的资源并返回非零退出状态。
 
 阶段统计参考 [rdma-core cmtime](https://github.com/linux-rdma/rdma-core/blob/4b7b208c6ba521aef52c6d6205677cd70942dafd/librdmacm/examples/cmtime.c)。URMA 生命周期参考 [UMDK urma_perftest](https://github.com/openeuler-mirror/umdk/tree/master/src/urma/tools/urma_perftest)。[实现方案](tasks/plan.md)
+
+## 批量测试与折线图
+
+使用 [批测配置与报告工具](tools/README.md) 扫描连接数、并行进程数和业务场景，输出 CSV、瓶颈摘要和按客户端、服务端分列的时延图。
