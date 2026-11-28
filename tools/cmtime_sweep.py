@@ -46,10 +46,13 @@ def object_fields(value, name, allowed):
 
 def read_config(path):
     raw = object_fields(json.loads(path.read_text(encoding="utf-8-sig")), "config",
-                        "server client base_port startup_timeout_s process_timeout_s cmtime_timeout_ms verify scenarios")
-    cfg = {}
+                        "server client mgmt_proto base_port base_jetty_id startup_timeout_s process_timeout_s cmtime_timeout_ms verify scenarios")
+    protocol = raw.get("mgmt_proto", "tcp")
+    if protocol not in ("tcp", "ub"):
+        raise ValueError("mgmt_proto must be tcp or ub")
+    cfg = {"mgmt_proto": protocol}
     for role in ("server", "client"):
-        allowed = "ssh binary device eid_index cpus"
+        allowed = "ssh binary device eid_index cpus mgmt_addr"
         if role == "server":
             allowed += " address bind"
         host = object_fields(raw.get(role), role, allowed)
@@ -59,6 +62,8 @@ def read_config(path):
             "eid_index": integer(host.get("eid_index", 0), f"{role}.eid_index", 0, 2**32 - 1),
             "cpus": options(host.get("cpus", []), f"{role}.cpus", 0, 2**20, allow_empty=True),
         }
+        if protocol == "ub":
+            normalized["mgmt_addr"] = text(host.get("mgmt_addr"), f"{role}.mgmt_addr")
         if host.get("ssh") is not None:
             destination = text(host["ssh"], f"{role}.ssh")
             if destination.startswith("-") or any(c.isspace() for c in destination):
@@ -71,6 +76,7 @@ def read_config(path):
 
     for name, default, low, high in (
         ("base_port", 18515, 1, 65535),
+        ("base_jetty_id", 21115, 1, 2**32 - 1),
         ("startup_timeout_s", 15, 1, 3600),
         ("process_timeout_s", 120, 1, 86400),
         ("cmtime_timeout_ms", 30000, 1, 3600000),
@@ -123,13 +129,16 @@ def read_config(path):
 
     needed = sum(len(s["connections"]) * sum(s["process_pairs"]) * s["repeats"]
                  for s in cfg["scenarios"])
-    if cfg["base_port"] + needed - 1 > 65535:
+    if protocol == "tcp" and cfg["base_port"] + needed - 1 > 65535:
         raise ValueError(f"The matrix needs {needed} TCP ports starting at {cfg['base_port']}")
+    if protocol == "ub" and cfg["base_jetty_id"] + needed - 1 > 2**32 - 1:
+        raise ValueError("The matrix exceeds the management Jetty ID range")
     return cfg
 
 
 def schedule(cfg):
     port = cfg["base_port"]
+    jetty_id = cfg["base_jetty_id"]
     sequence = 0
     for scenario in cfg["scenarios"]:
         for count, pairs, repeat in itertools.product(
@@ -137,8 +146,10 @@ def schedule(cfg):
             sequence += 1
             yield {"round": sequence, "scenario": scenario["name"], "connections": count,
                    "process_pairs": pairs, "repeat": repeat, "first_port": port,
+                   "mgmt_proto": cfg["mgmt_proto"], "first_jetty_id": jetty_id,
                    "verify": cfg["verify"]}
             port += pairs
+            jetty_id += pairs
 
 
 def host_command(host, argv):
@@ -155,10 +166,17 @@ def test_command(cfg, role, job, index):
     if host["cpus"]:
         argv += ["taskset", "-c", str(host["cpus"][index])]
     argv += [host["binary"], "--device", host["device"], "--eid-index", str(host["eid_index"]),
-             "--port", str(port), "--connections", str(job["connections"]),
+             "--connections", str(job["connections"]),
              "--timeout-ms", str(cfg["cmtime_timeout_ms"])]
+    if cfg["mgmt_proto"] == "ub":
+        argv += ["--mgmt-proto", "ub", "--mgmt-addr", host["mgmt_addr"],
+                 "--jetty-id", str(job["first_jetty_id"] + index)]
+    else:
+        argv += ["--port", str(port)]
     if role == "server":
-        argv += ["--server", "--bind", host["bind"]]
+        argv += ["--server"]
+        if cfg["mgmt_proto"] == "tcp":
+            argv += ["--bind", host["bind"]]
     else:
         argv += ["--client", cfg["server"]["address"]]
     if cfg["verify"]:
@@ -216,8 +234,9 @@ def run_round(cfg, job, directory):
     procs = {}
     error = None
     try:
-        if busy := listening_ports(cfg["server"], ports, cfg["startup_timeout_s"]):
-            raise RuntimeError(f"TCP ports already in use: {sorted(busy)}")
+        if cfg["mgmt_proto"] == "tcp":
+            if busy := listening_ports(cfg["server"], ports, cfg["startup_timeout_s"]):
+                raise RuntimeError(f"TCP ports already in use: {sorted(busy)}")
         started = time.monotonic()
         for idx in range(job["process_pairs"]):
             launch(test_command(cfg, "server", job, idx), folder / f"server-{idx+1:03d}.log",
@@ -229,7 +248,7 @@ def run_round(cfg, job, directory):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise RuntimeError("Timed out waiting for server listeners")
-            if listening_ports(cfg["server"], ports, remaining) == ports:
+            if server_ready(cfg, job, folder, ports, remaining):
                 break
             time.sleep(min(0.10, remaining))
 
@@ -252,7 +271,9 @@ def run_round(cfg, job, directory):
                 process = procs.get((role, idx))
                 logfile = folder / f"{role}-{idx+1:03d}.log"
                 records.append({
-                    "role": role, "pair": idx + 1, "port": job["first_port"] + idx,
+                    "role": role, "pair": idx + 1,
+                    "port": job["first_port"] + idx if cfg["mgmt_proto"] == "tcp" else None,
+                    "jetty_id": job["first_jetty_id"] + idx if cfg["mgmt_proto"] == "ub" else None,
                     "exit_code": process.returncode if process else None,
                     "log": logfile.relative_to(directory).as_posix() if logfile.exists() else None,
                 })
@@ -264,6 +285,18 @@ def run_round(cfg, job, directory):
     if not ok:
         print(f"Round {job['round']} failed: {error or 'see process logs'}", file=sys.stderr)
     return ok
+
+
+def server_ready(cfg, job, folder, ports, timeout):
+    if cfg["mgmt_proto"] == "tcp":
+        return listening_ports(cfg["server"], ports, timeout) == ports
+    for idx in range(job["process_pairs"]):
+        log = folder / f"server-{idx+1:03d}.log"
+        expected = (f"Listening on UB control {cfg['server']['mgmt_addr']} "
+                    f"jetty {job['first_jetty_id'] + idx}")
+        if expected not in log.read_text(encoding="utf-8", errors="replace").splitlines():
+            return False
+    return True
 
 
 def hook(scenario, action, directory):
@@ -311,7 +344,7 @@ def main():
     parser.add_argument("config", type=Path)
     parser.add_argument("--out", type=Path, help="New result directory")
     parser.add_argument("--scenario", help="Run one named scenario from the config")
-    parser.add_argument("--dry-run", action="store_true", help="Show port allocation without starting tests")
+    parser.add_argument("--dry-run", action="store_true", help="Show management address allocation without starting tests")
     parser.add_argument("--keep-going", action="store_true", help="Continue after failed measurement rounds")
     args = parser.parse_args()
     if not args.dry_run and args.out is None:
@@ -323,9 +356,11 @@ def main():
             raise ValueError(f"Unknown scenario: {args.scenario}")
         if args.dry_run:
             for job in jobs:
-                last = job["first_port"] + job["process_pairs"] - 1
+                first = job["first_port"] if cfg["mgmt_proto"] == "tcp" else job["first_jetty_id"]
+                last = first + job["process_pairs"] - 1
                 print(f"{job['round']:5} {job['scenario']:20} connections={job['connections']} "
-                      f"pairs={job['process_pairs']} repeat={job['repeat']} ports={job['first_port']}-{last}")
+                      f"pairs={job['process_pairs']} repeat={job['repeat']} "
+                      f"{cfg['mgmt_proto']}_ids={first}-{last}")
             return 0
         if not sys.platform.startswith("linux"):
             raise ValueError("Run live measurements from a Linux coordinator")

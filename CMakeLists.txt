@@ -11,7 +11,7 @@ if(NOT URMA_INCLUDE_DIR OR NOT URMA_LIBRARY)
     message(FATAL_ERROR "Install the UMDK URMA SDK or set URMA_INCLUDE_DIR and URMA_LIBRARY")
 endif()
 
-add_executable(urma_cmtime src/main.c src/benchmark.c src/control.c src/endpoint.c)
+add_executable(urma_cmtime src/main.c src/benchmark.c src/control.c src/control_ub.c src/endpoint.c)
 target_compile_features(urma_cmtime PRIVATE c_std_11)
 target_compile_definitions(urma_cmtime PRIVATE _GNU_SOURCE)
 target_compile_options(urma_cmtime PRIVATE -Wall -Wextra -Wformat=2)

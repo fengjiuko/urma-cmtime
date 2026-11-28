@@ -20,7 +20,7 @@ COUNTS = ("ok", "failed", "skipped")
 TIMES = ("min_us", "avg_us", "max_us", "sum_us", "total_us")
 SCALARS = {"endpoint_setup_us": "endpoint_setup_us", "exchange_ids_us": "exchange_ids_us",
            "batch_ready_us": "batch_ready_us", "connections/s": "connections_per_s"}
-AXES = ("scenario", "connections", "process_pairs")
+AXES = ("mgmt_proto", "scenario", "connections", "process_pairs")
 
 
 def measurement(token):
@@ -113,15 +113,19 @@ def input_rounds(directory, source):
                     error = str(exc)
             processes.append({**process, "log": str(directory / log) if log else "",
                               "text": content, "error": error})
-        yield {**job, "source": source, "processes": processes}
+        yield {**job, "mgmt_proto": job.get("mgmt_proto", "tcp"), "source": source, "processes": processes}
 
 
 def transcript_round(path, name):
     text = path.read_text(encoding="utf-8-sig")
-    starts = list(re.finditer(r"(?m)^(Listening on|Connecting to) TCP control .+$", text))
+    starts = list(re.finditer(r"(?m)^(Listening on|Connecting to) (TCP|UB) control .+$", text))
     roles = ["server" if match[1] == "Listening on" else "client" for match in starts]
     if sorted(roles) != sorted(ROLES):
         raise ValueError("Transcript must contain exactly one server and one client run")
+    protocols = {mark[2].lower() for mark in starts}
+    if len(protocols) != 1:
+        raise ValueError("Transcript peers must use the same management protocol")
+    protocol = protocols.pop()
     processes = []
     counts = set()
     verify = False
@@ -132,11 +136,13 @@ def transcript_round(path, name):
         verify |= parsed["verified"]
         fields = mark[0].split()
         port = int(fields[-1]) if fields[-1].isdigit() else None
-        processes.append({"role": role, "pair": 1, "port": port, "exit_code": None,
+        processes.append({"role": role, "pair": 1, "port": port if protocol == "tcp" else None,
+                          "jetty_id": port if protocol == "ub" else None, "exit_code": None,
                           "log": str(path), "text": block, "error": None})
     if len(counts) != 1 or None in counts or next(iter(counts)) <= 0:
         raise ValueError("Transcript connection count is missing or differs between roles")
     return {"source": str(path), "round": 1, "scenario": name, "connections": counts.pop(),
+            "mgmt_proto": protocol,
             "process_pairs": 1, "repeat": 1, "verify": verify, "error": None,
             "transcript": True, "processes": processes}
 
@@ -181,6 +187,7 @@ def summarize(jobs):
         for process, result, problems in evaluated:
             role = process["role"]
             record = {**ident, "role": role, "pair": process["pair"], "port": process["port"],
+                      "jetty_id": process.get("jetty_id"),
                       "exit_code": process["exit_code"], "log": process["log"], "valid_round": valid}
             process_rows.append({**record, **{key: result.get(key) for key in SCALARS.values()},
                                  "verified": result["verified"], "error": " | ".join(problems)})
@@ -228,7 +235,7 @@ def write_csv(path, rows, columns):
 def write_tables(out, jobs):
     rounds, processes, stages, summary = summarize(jobs)
     ident = ("source", "round", *AXES, "repeat")
-    process_keys = ident + ("role", "pair", "port", "exit_code", "log", "valid_round")
+    process_keys = ident + ("role", "pair", "port", "jetty_id", "exit_code", "log", "valid_round")
     write_csv(out / "rounds.csv", rounds, ident + ("valid", "error"))
     write_csv(out / "processes.csv", processes, process_keys + tuple(SCALARS.values()) + ("verified", "error"))
     write_csv(out / "stages.csv", stages, process_keys + ("phase",) + COUNTS + TIMES)
@@ -246,20 +253,20 @@ def write_bottlenecks(path, rounds, summary):
         "# URMA 建连时延分析", "",
         f"完整成功轮次 {sum(row['valid'] for row in rounds)} / {len(rounds)}。",
         "图表使用完整成功轮次。原始数据及异常原因见 stages.csv 和 rounds.csv。", "",
-        "| 场景 | 每进程连接对 | 并发进程对 | 端 | 有效轮 | 最慢建连步骤 | 最慢拆连步骤 | 最慢进程就绪均值（ms） |",
-        "| --- | ---: | ---: | --- | ---: | --- | --- | ---: |",
+        "| 管理通道 | 场景 | 每进程连接对 | 并发进程对 | 端 | 有效轮 | 最慢建连步骤 | 最慢拆连步骤 | 最慢进程就绪均值（ms） |",
+        "| --- | --- | ---: | ---: | --- | ---: | --- | --- | ---: |",
     ]
-    for (scenario, connections, pairs, role), metrics in sorted(grouped.items()):
+    for (protocol, scenario, connections, pairs, role), metrics in sorted(grouped.items()):
         setup = max((metrics[phase] for phase in SETUP), key=lambda row: row["avg_us"])
         teardown = max((metrics[phase] for phase in TEARDOWN), key=lambda row: row["avg_us"])
         ready = metrics["slowest_batch_ready_us"]
         label = scenario.replace("|", "\\|").replace("\n", " ")
-        lines.append(f"| {label} | {connections} | {pairs} | {role} | {ready['valid_rounds']} | "
+        lines.append(f"| {protocol} | {label} | {connections} | {pairs} | {role} | {ready['valid_rounds']} | "
                      f"{setup['metric']} {setup['avg_us']:.3f} µs | "
                      f"{teardown['metric']} {teardown['avg_us']:.3f} µs | {ready['avg_us']/1000:.3f} |")
     if grouped:
         lines += ["", "阶段平均值按成功调用次数加权。每轮对同一端取各进程 batch_ready_us 的最大值，再对各轮求均值。"]
-        axes = {(key[1], key[2]) for key in grouped}
+        axes = {(key[2], key[3]) for key in grouped}
         if len(axes) == 1:
             lines.append("现有测量只有一个并发配置，图中显示实测点。增加并发配置后可观察变化趋势。")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")

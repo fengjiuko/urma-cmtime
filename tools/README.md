@@ -18,6 +18,28 @@ python3 tools/cmtime_sweep.py cmtime.local.json --scenario idle --out runs/idle
 
 脚本为所有配置轮次预分配端口，用 `ss` 等待服务端监听后启动对应客户端。各轮日志、端口、配置及进程退出码保存在结果目录。默认一轮失败就停止，使用 `--keep-going` 可以继续剩余轮次。每次测试使用新的结果目录。
 
+### 公知 Jetty 批测
+
+复制 [UB 管理通道示例](cmtime_sweep.ub.example.json)，填写两端实际的
+`mgmt_addr`、设备和二进制路径。配置 `mgmt_proto` 为 `ub`，
+`server.address` 为服务端管理 EID，`base_jetty_id` 为首个应用公知
+Jetty ID。脚本为每个进程对、每个轮次分配独立 ID，并等待服务端日志中的
+`Listening on UB control` 就绪消息后启动客户端。
+每个进程持有一对管理 Jetty，并行进程对使用各自的管理资源。
+
+```sh
+cp tools/cmtime_sweep.ub.example.json cmtime.ub.json
+# 填写两端实际配置后执行。
+python3 tools/cmtime_sweep.py cmtime.ub.json --dry-run
+python3 tools/cmtime_sweep.py cmtime.ub.json --out runs/ub
+python3 tools/cmtime_report.py runs/tcp runs/ub --out runs/compare
+```
+
+CSV 与瓶颈报告记录 `mgmt_proto`，图例同时展示场景和管理通道，
+可在相同连接数、进程对数和业务场景下比较 TCP 与 UB。
+历史日志按 TCP 处理。UB 批测的管理寻址和就绪检查均使用 EID、Jetty ID
+和进程日志。
+
 ## 业务场景
 
 已有业务在运行时，使用 `--scenario` 选择对应场景，在不同条件下分别采集并合并报告。示例中的 `write-load` 场景用于已经启动写入业务的环境，场景名只用于标识数据。若使用已有的 `urma_multi_bw.sh` 产生背景负载，可固定 `COUNTS`，让业务覆盖完整采集时间，并使用与 cmtime 不同的 TCP 管理端口。

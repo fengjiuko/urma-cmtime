@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "control.h"
+#include "control_ub.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -167,6 +168,13 @@ int control_exchange(struct control *control, const void *local, void *remote, s
     if (!control->usable) {
         return -1;
     }
+    if (control->protocol == CONTROL_UB) {
+        int result = control_ub_exchange(control, local, remote, size);
+        if (result != 0) {
+            control->usable = false;
+        }
+        return result;
+    }
 
     const uint64_t deadline = now_ns() + control->timeout_ms * NS_PER_MS;
     int fd = control->fd;
@@ -203,7 +211,9 @@ bool control_phase(struct control *control, uint32_t phase, bool ok)
     if (remote[0] != local[0] || ntohl(remote[1]) > 1) {
         fprintf(stderr, "Unexpected peer status at stage %u\n", phase);
         control->usable = false;
-        shutdown(control->fd, SHUT_RDWR);
+        if (control->fd >= 0) {
+            shutdown(control->fd, SHUT_RDWR);
+        }
         return false;
     }
     if (remote[1] == 0) {
@@ -211,4 +221,18 @@ bool control_phase(struct control *control, uint32_t phase, bool ok)
         return false;
     }
     return ok;
+}
+
+bool control_close(struct control *control)
+{
+    control->usable = false;
+    if (control->protocol == CONTROL_UB) {
+        return control_ub_close(control);
+    }
+    if (control->fd >= 0) {
+        int result = close(control->fd);
+        control->fd = -1;
+        return result == 0;
+    }
+    return true;
 }

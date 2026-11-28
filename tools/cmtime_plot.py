@@ -23,8 +23,9 @@ STYLE = (("-", "o"), ("--", "s"), ("-.", "^"), (":", "D"), ("-", "x"), ("--", "v
 
 
 def draw(path, rows, horizontal, fixed, value, xvalues):
-    scenarios = sorted({r["scenario"] for r in rows})
-    samples = {(r["scenario"], r["role"], r["metric"], r[horizontal]): r["avg_us"] for r in rows}
+    scenarios = sorted({(r["mgmt_proto"], r["scenario"]) for r in rows})
+    samples = {((r["mgmt_proto"], r["scenario"]), r["role"], r["metric"], r[horizontal]): r["avg_us"]
+               for r in rows}
     fig, axes = plt.subplots(3, 2, sharex=True, sharey="row", figsize=(11.6, 8))
     xlabel = {"connections": "Jetty pairs per process", "process_pairs": "Concurrent process pairs"}
 
@@ -65,7 +66,7 @@ def draw(path, rows, horizontal, fixed, value, xvalues):
     phase_legend = [Line2D([], [], color=COLORS[metric], label=metric.removesuffix("_jetty"))
                     for metric in list(COLORS)[:6]]
     scenario_legend = [Line2D([], [], color="#404552", ls=STYLE[i % len(STYLE)][0],
-                              marker=STYLE[i % len(STYLE)][1], label=name)
+                              marker=STYLE[i % len(STYLE)][1], label=f"{name[1]} ({name[0]})")
                        for i, name in enumerate(scenarios)]
     fig.suptitle(f"URMA connection latency · {xlabel[fixed]} = {value}", y=0.98, fontsize=15)
     fig.legend(handles=phase_legend, loc="upper center", bbox_to_anchor=(0.5, 0.933),

@@ -1,0 +1,41 @@
+{
+  "mgmt_proto": "ub",
+  "base_jetty_id": 21115,
+  "server": {
+    "ssh": "bench-server",
+    "address": "fe80::1",
+    "mgmt_addr": "fe80::1",
+    "binary": "/opt/urma-cmtime/build/urma_cmtime",
+    "device": "udma0",
+    "eid_index": 0
+  },
+  "client": {
+    "mgmt_addr": "fe80::2",
+    "binary": "./build/urma_cmtime",
+    "device": "udma0",
+    "eid_index": 0
+  },
+  "startup_timeout_s": 15,
+  "cmtime_timeout_ms": 30000,
+  "process_timeout_s": 120,
+  "verify": true,
+  "scenarios": [
+    {
+      "name": "idle",
+      "connections": [
+        1,
+        2,
+        4,
+        8,
+        16,
+        32,
+        64,
+        100
+      ],
+      "process_pairs": [
+        1
+      ],
+      "repeats": 5
+    }
+  ]
+}

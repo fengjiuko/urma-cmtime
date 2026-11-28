@@ -30,8 +30,11 @@ static bool urma_ok(urma_status_t status, const char *operation)
 bool endpoint_open(struct endpoint *ep, char *device, uint32_t eid_index, uint32_t count)
 {
     urma_init_attr_t init_attr = {0};
-    ep->initialized = urma_ok(urma_init(&init_attr), "urma_init");
-    if (!ep->initialized) {
+    urma_status_t init_status = urma_init(&init_attr);
+    /* A UB control channel already owns the process-wide runtime. */
+    ep->initialized = init_status == URMA_SUCCESS;
+    if (init_status != URMA_SUCCESS && init_status != URMA_EEXIST) {
+        urma_ok(init_status, "urma_init");
         return false;
     }
 
