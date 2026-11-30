@@ -3,6 +3,7 @@
 
 #include <urma_api.h>
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -136,11 +137,12 @@ static bool import_peer(struct control_ub *ub, const urma_jetty_id_t *id)
     return true;
 }
 
-static bool create_resources(struct control_ub *ub, const char *local_eid,
+static bool create_resources(struct control_ub *ub, char *device_name, uint32_t eid_index,
+                             const char *local_eid,
                              uint32_t local_jetty_id)
 {
     urma_eid_t eid;
-    if (urma_str_to_eid(local_eid, &eid) != 0) {
+    if (local_eid != NULL && urma_str_to_eid(local_eid, &eid) != 0) {
         fprintf(stderr, "Invalid local management EID %s\n", local_eid);
         return false;
     }
@@ -149,9 +151,12 @@ static bool create_resources(struct control_ub *ub, const char *local_eid,
         return false;
     }
     ub->initialized = true;
-    urma_device_t *device = urma_get_device_by_eid(eid, URMA_TRANSPORT_UB);
-    if (device == NULL || strncmp(device->name, "udma", 4) != 0) {
-        fprintf(stderr, "Local management EID requires a native UDMA device\n");
+    urma_device_t *device = local_eid != NULL ? urma_get_device_by_eid(eid, URMA_TRANSPORT_UB)
+                                             : urma_get_device_by_name(device_name);
+    if (device == NULL || device->type != URMA_TRANSPORT_UB ||
+        strncmp(device->name, "udma", 4) != 0) {
+        fprintf(stderr, "Management endpoint requires a native UDMA device (requested %s)\n",
+                device_name);
         return false;
     }
     urma_device_attr_t attr = {0};
@@ -171,7 +176,7 @@ static bool create_resources(struct control_ub *ub, const char *local_eid,
         return false;
     }
 
-    uint32_t eid_count = 0, eid_index = 0;
+    uint32_t eid_count = 0;
     urma_eid_info_t *eids = urma_get_eid_list(device, &eid_count);
     if (eids == NULL) {
         fprintf(stderr, "Read management device EIDs failed\n");
@@ -179,7 +184,10 @@ static bool create_resources(struct control_ub *ub, const char *local_eid,
     }
     bool found = false;
     for (uint32_t i = 0; i < eid_count; ++i) {
-        if (memcmp(eid.raw, eids[i].eid.raw, URMA_EID_SIZE) == 0) {
+        bool matches = local_eid != NULL
+                           ? memcmp(eid.raw, eids[i].eid.raw, URMA_EID_SIZE) == 0
+                           : eids[i].eid_index == eid_index;
+        if (matches) {
             eid_index = eids[i].eid_index;
             found = true;
             break;
@@ -187,7 +195,11 @@ static bool create_resources(struct control_ub *ub, const char *local_eid,
     }
     urma_free_eid_list(eids);
     if (!found) {
-        fprintf(stderr, "Local management EID is absent from the device EID table\n");
+        if (local_eid != NULL) {
+            fprintf(stderr, "Local management EID is absent from the device EID table\n");
+        } else {
+            fprintf(stderr, "EID index %u is absent from device %s\n", eid_index, device_name);
+        }
         return false;
     }
     ub->context = urma_create_context(device, eid_index);
@@ -267,12 +279,13 @@ static bool create_resources(struct control_ub *ub, const char *local_eid,
     return true;
 }
 
-int control_ub_open(struct control *control, const char *local_eid,
+int control_ub_open(struct control *control, char *device, uint32_t eid_index, const char *local_eid,
                     const char *peer_eid, uint32_t jetty_id)
 {
     control->ub = calloc(1, sizeof(*control->ub));
     struct control_ub *ub = control->ub;
-    if (ub == NULL || !create_resources(ub, local_eid, control->server ? jetty_id : 0)) {
+    if (ub == NULL ||
+        !create_resources(ub, device, eid_index, local_eid, control->server ? jetty_id : 0)) {
         return -1;
     }
     if (control->server && !post_receive(ub, HANDSHAKE_SLOT, 1)) {
@@ -287,6 +300,14 @@ int control_ub_open(struct control *control, const char *local_eid,
     uint64_t deadline = now_ns() + control->timeout_ms * UINT64_C(1000000);
     unsigned char handshake = 'H', reply;
     if (control->server) {
+        char selected_eid[INET6_ADDRSTRLEN];
+        if (local_eid == NULL) {
+            if (inet_ntop(AF_INET6, ub->context->eid.raw, selected_eid, sizeof(selected_eid)) == NULL) {
+                perror("Format local management EID");
+                return -1;
+            }
+            local_eid = selected_eid;
+        }
         /* Publish readiness only after the fixed-ID Jetty and all receives exist. */
         printf("Listening on UB control %s jetty %u\n", local_eid, jetty_id);
         urma_cr_t completion;

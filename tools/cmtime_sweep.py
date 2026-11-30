@@ -62,7 +62,7 @@ def read_config(path):
             "eid_index": integer(host.get("eid_index", 0), f"{role}.eid_index", 0, 2**32 - 1),
             "cpus": options(host.get("cpus", []), f"{role}.cpus", 0, 2**20, allow_empty=True),
         }
-        if protocol == "ub":
+        if protocol == "ub" and host.get("mgmt_addr") is not None:
             normalized["mgmt_addr"] = text(host.get("mgmt_addr"), f"{role}.mgmt_addr")
         if host.get("ssh") is not None:
             destination = text(host["ssh"], f"{role}.ssh")
@@ -169,8 +169,9 @@ def test_command(cfg, role, job, index):
              "--connections", str(job["connections"]),
              "--timeout-ms", str(cfg["cmtime_timeout_ms"])]
     if cfg["mgmt_proto"] == "ub":
-        argv += ["--mgmt-proto", "ub", "--mgmt-addr", host["mgmt_addr"],
-                 "--jetty-id", str(job["first_jetty_id"] + index)]
+        argv += ["--mgmt-proto", "ub", "--jetty-id", str(job["first_jetty_id"] + index)]
+        if "mgmt_addr" in host:
+            argv += ["--mgmt-addr", host["mgmt_addr"]]
     else:
         argv += ["--port", str(port)]
     if role == "server":
@@ -292,9 +293,9 @@ def server_ready(cfg, job, folder, ports, timeout):
         return listening_ports(cfg["server"], ports, timeout) == ports
     for idx in range(job["process_pairs"]):
         log = folder / f"server-{idx+1:03d}.log"
-        expected = (f"Listening on UB control {cfg['server']['mgmt_addr']} "
-                    f"jetty {job['first_jetty_id'] + idx}")
-        if expected not in log.read_text(encoding="utf-8", errors="replace").splitlines():
+        expected = rf"Listening on UB control \S+ jetty {job['first_jetty_id'] + idx}"
+        if not any(re.fullmatch(expected, line)
+                   for line in log.read_text(encoding="utf-8", errors="replace").splitlines()):
             return False
     return True
 

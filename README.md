@@ -33,25 +33,27 @@ cmake --build build -j
 
 ### 公知 Jetty 管理通道
 
-先在服务端执行下面的命令。将示例中的 `fe80::1` 和 `fe80::2`
-替换为两端实际管理 EID。`--mgmt-addr` 对应的设备须支持原生 UDMA、
-RM 和 CTP，业务设备通过 `--device/--eid-index` 单独指定。
+先在服务端执行下面的命令。将客户端命令中的 `fe80::1`
+替换为服务端实际 EID。本地管理端点默认复用 `--device` 设备与
+`--eid-index` 索引，自动从设备 EID 表中读取本地 EID。
+设备须支持原生 UDMA、RM 和 CTP。
 
 ```sh
 # 服务端，先启动。21115 是应用申请的固定管理 Jetty ID。
 ./build/urma_cmtime --server --device udma0 --eid-index 0 \
-  --mgmt-proto ub --mgmt-addr fe80::1 --jetty-id 21115 \
+  --mgmt-proto ub --jetty-id 21115 \
   --connections 100 --verify
 
 # 客户端，在服务端打印 Listening on UB control 后启动。
 ./build/urma_cmtime --client fe80::1 --device udma1 --eid-index 0 \
-  --mgmt-proto ub --mgmt-addr fe80::2 --jetty-id 21115 \
+  --mgmt-proto ub --jetty-id 21115 \
   --connections 100 --verify
 ```
 
 `--jetty-id` 的短参数是 `-P`。两端填写服务端的同一个管理 Jetty ID，
-客户端本地管理 Jetty 使用驱动自动分配的 ID。`--mgmt_proto`、
-`--mgmt_addr` 也可作为参数拼写。UB 模式通过 `--client` 指定服务端
+客户端本地管理 Jetty 使用驱动自动分配的 ID。需要单独选择管理 EID
+时可传入 `--mgmt-addr EID`，程序会据此查找管理设备和 EID 索引。
+`--mgmt_proto`、`--mgmt_addr` 也可作为参数拼写。UB 模式通过 `--client` 指定服务端
 EID，并使用 `--jetty-id` 指定约定 ID。
 
 服务端预投递握手和数据接收请求后才打印监听就绪。客户端导入服务端

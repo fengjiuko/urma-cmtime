@@ -21,7 +21,8 @@ python3 tools/cmtime_sweep.py cmtime.local.json --scenario idle --out runs/idle
 ### 公知 Jetty 批测
 
 复制 [UB 管理通道示例](cmtime_sweep.ub.example.json)，填写两端实际的
-`mgmt_addr`、设备和二进制路径。配置 `mgmt_proto` 为 `ub`，
+`device`、`eid_index` 和二进制路径。管理端点默认复用本地设备与
+EID 索引，可选 `mgmt_addr` 用于单独指定本地管理 EID。配置 `mgmt_proto` 为 `ub`，
 `server.address` 为服务端管理 EID，`base_jetty_id` 为首个应用公知
 Jetty ID。脚本为每个进程对、每个轮次分配独立 ID，并等待服务端日志中的
 `Listening on UB control` 就绪消息后启动客户端。

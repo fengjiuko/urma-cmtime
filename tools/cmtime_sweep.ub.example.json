@@ -4,13 +4,11 @@
   "server": {
     "ssh": "bench-server",
     "address": "fe80::1",
-    "mgmt_addr": "fe80::1",
     "binary": "/opt/urma-cmtime/build/urma_cmtime",
     "device": "udma0",
     "eid_index": 0
   },
   "client": {
-    "mgmt_addr": "fe80::2",
     "binary": "./build/urma_cmtime",
     "device": "udma0",
     "eid_index": 0

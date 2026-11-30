@@ -37,7 +37,7 @@ static void usage(FILE *stream)
         "  -b, --bind HOST        Server control listen address (default 0.0.0.0)\n"
         "  -p, --port PORT        TCP control port (default 18515)\n"
         "      --mgmt-proto NAME  Management channel tcp (default) or ub\n"
-        "      --mgmt-addr EID    Local management EID, required for ub\n"
+        "      --mgmt-addr EID    Override local UB management EID (default DEV/EID index)\n"
         "  -P, --jetty-id ID      Server management Jetty ID, required for ub\n"
         "  -c, --connections N    Jetty pairs in the measured batch (default 100)\n"
         "  -t, --timeout-ms MS    Timeout for management setup, exchanges and\n"
@@ -139,7 +139,7 @@ static bool parse_args(int argc, char **argv, struct config *cfg)
     }
 
     if (cfg->protocol == CONTROL_UB) {
-        if (cfg->mgmt_addr == NULL || cfg->mgmt_addr[0] == '\0' ||
+        if ((cfg->mgmt_addr != NULL && cfg->mgmt_addr[0] == '\0') ||
             cfg->jetty_id == 0 || cfg->bind_host != NULL || port_set) {
             return false;
         }
@@ -185,7 +185,8 @@ int main(int argc, char **argv)
     }
     int opened;
     if (cfg.protocol == CONTROL_UB) {
-        opened = control_ub_open(&control, cfg.mgmt_addr, cfg.client_host, cfg.jetty_id);
+        opened = control_ub_open(&control, cfg.device, cfg.eid_index, cfg.mgmt_addr,
+                                 cfg.client_host, cfg.jetty_id);
     } else {
         printf("%s TCP control %s port %s\n", cfg.server ? "Listening on" : "Connecting to", host, cfg.port);
         opened = control_open(&control, host, cfg.port);
