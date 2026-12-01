@@ -110,6 +110,7 @@ bool endpoint_open(struct endpoint *ep, char *device, uint32_t eid_index, uint32
         .shared = {.jfr = ep->jfr, .jfc = ep->jfc}
     };
     printf("UDMA device %s, EID index %u, RC/RTP priority %u\n", device, eid_index, priority);
+    printf("receive_queue     shared\n");
     return true;
 }
 
