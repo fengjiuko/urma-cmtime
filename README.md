@@ -79,14 +79,87 @@ EID，并使用 `--jetty-id` 指定约定 ID。
 | `ok`、`failed`、`skipped` | 各阶段的成功、失败和未执行数 |
 | `min`、`avg`、`max`、`sum` | 各阶段成功样本的单次耗时统计，单位为微秒 |
 | `total` | 本端处理整批该阶段的耗时，单位为微秒 |
+| `stage_percentiles` | 该进程逐次成功调用的样本数、p50 和 p99，单位为微秒 |
+| `local_setup` | 每条连接全部已启用建立阶段的调用耗时之和，再对这些和求分位数 |
 | `exchange_ids_us` | 正式批次的 Jetty 标识编码、所选管理通道交换和解码时间 |
 | `batch_ready_us` | 从开始创建本批 Jetty，到本端确认双方完成绑定。包含标识交换和阶段同步 |
 | `connections/s` | 正式批次的连接对数除以本端的批量就绪时间 |
 
 `--verify` 在正式计时结束后新建一对 Jetty，双方各发一个 8 字节消息，检查 SEND 和 RECV 完成项、接收长度与内容。任一阶段失败时，程序尝试回收已取得的资源并返回非零退出状态。
 
+正式轮次在各阶段计时结束后输出 `stage_samples_ns`。样本按调用顺序记录，使用纳秒整数。p50 与 p99 取排序后的第 `ceil(0.50 × n)` 和第 `ceil(0.99 × n)` 个样本，秩从 1 开始。预热和收发验证的建联调用另行执行。小于 100 个样本时，p99 等于样本最大值。比较尾延迟时，固定并发配置，多跑独立轮次，并同时查看样本数和有效轮次。
+
+### TP 绑定与逐连接 segment
+
+两端可添加 `--tp-aware`，也接受 perftest 的 `--tp_aware` 写法。两种路径均由 `--device`、`--eid-index` 选择本地端点。显式 TP 路径按本地和远端 Jetty 的 EID 调用 `urma_get_tp_list()` 获取一个 RTP handle，交换两端 handle/PSN，然后调用 `urma_import_jetty_ex()` 和 `urma_bind_jetty_ex()`。默认路径调用 `urma_import_jetty()` 和 `urma_bind_jetty()`，TP 处理由运行库与 provider 完成。该选项遵循本地 SDK 的 perftest RC/RTP 流程。
+
+`--segment-bytes N` 为每条连接增加独立的 N 字节业务内存段，默认 0 表示仅测 Jetty。此路径使用预先触页的普通内存、无 token 鉴权、READ/WRITE 权限和显式 token ID 分配。segment 注册本身仍会产生页固定及驱动映射等成本。两端保持相同模式和大小，新版本启动时协商这些设置。
+
+| 指标 | 起止边界 |
+| --- | --- |
+| `alloc_seg_buffer / init_seg_buffer` | 页对齐分配 / 清零触页 |
+| `alloc_token_id / free_token_id` | 显式分配 / 释放 token ID |
+| `register_seg / unregister_seg` | 注册本地业务段 / 注销 |
+| `exchange_segments` | 批量编码、交换、解码业务段描述符，含远端地址及访问元数据 |
+| `import_seg / unimport_seg` | 导入远端业务段 / 取消导入 |
+| `get_tp` | 按 Jetty 的双端 EID 获取一个 TP handle |
+| `exchange_tps` | 批量准备、交换及解码双端 TP handle 和 PSN |
+| `import_jetty / bind_jetty` | 按所选路径分别调用普通或扩展 API |
+| `sync_*` | 对应阶段的双端状态确认及对端等待 |
+
+逐连接资源操作保留原始样本和 p50/p99。交换及同步的 `stage_batch_ns` 每轮各产生一个整批样本。`local_setup` 对同一连接的全部已启用建立阶段求和，涵盖可选 segment 与 TP 获取操作。`batch_ready_us` 同时涵盖这些阶段、标识交换和双端同步。segment 注册成功后，双方先完成远端段取消导入的确认，再注销本地段并释放内存。
+
+两端在现有命令后分别添加下面的参数即可对照。先固定两端设备、EID、连接数、内存大小、并发进程与预热条件。
+
+```sh
+# 默认 TP 处理，额外测量每连接 4 KiB segment
+--segment-bytes 4096
+# 显式 TP 获取、交换及绑定，同样测量每连接 4 KiB segment
+--segment-bytes 4096 --tp-aware
+```
+
+双端需重新构建同一版二进制。该版参数协商协议为 v2，会检查对端版本及配置。
+
+### 内存管理打点
+
+每个 `memory_sample_ns` 记录用途、阶段、字节数、结果和纳秒耗时。`ub_control` 对应 `--mgmt-proto ub` 的共享控制缓冲区，`verify` 对应 `--verify` 的验证缓冲区。每个缓冲区各记录一组实际操作。
+
+| 阶段 | 计时窗口 |
+| --- | --- |
+| `buffer_alloc` | 页对齐分配 `posix_memalign()` |
+| `buffer_init` | 清零并触碰缓冲区。验证缓冲区在此写入校验载荷 |
+| `segment_register` | 本地 `urma_register_seg()` 调用 |
+| `segment_unregister` | 队列清理后的 `urma_unregister_seg()` 调用 |
+| `buffer_free` | 可安全释放后调用 `free()` |
+
+管理缓冲区在正式建联批次前注册，验证缓冲区在正式批次后注册。内存样本在进程收尾时输出，独立于 `batch_ready_us` 和逐 Jetty 统计。独立 SEND/RECV 验证使用本地 segment。正式轮次启用 `--segment-bytes` 后会另外测量业务段的远端导入和取消导入。
+
+`--live-metrics`（短参数 `-l`）在正式测量中逐阶段输出成功数、失败数、跳过数、最小值、平均值、最大值、累计和批次耗时。端点交换完成和双方确认绑定后也会立即输出对应的数值。单阶段计时在打印前结束，批量就绪是墙钟耗时，实时模式会计入该模式下的输出与同步开销。跨轮比较时保持实时设置一致。
+
 阶段统计参考 [rdma-core cmtime](https://github.com/linux-rdma/rdma-core/blob/4b7b208c6ba521aef52c6d6205677cd70942dafd/librdmacm/examples/cmtime.c)。URMA 生命周期参考 [UMDK urma_perftest](https://github.com/openeuler-mirror/umdk/tree/master/src/urma/tools/urma_perftest)。[实现方案](tasks/plan.md)
+
+## URMA 与 RDMA 建联的对应关系
+
+RC 通信都需要准备本地端点和队列、取得远端标识、建立可靠传输关系，并按数据访问方式准备可供设备使用的内存。应用通过 TCP 交换标识时，URMA 和手动 verbs 的流程形态接近。交换内容和后续资源操作各有对应对象。
+
+| 工作 | URMA RC/RTP | RDMA RC |
+| --- | --- | --- |
+| 本地端点 | 创建 Jetty，共享 JFC/JFR | 创建 QP，关联 CQ/SRQ/PD |
+| 远端通信标识 | EID、UASID、Jetty ID | QPN、PSN、GID/LID 等 |
+| 远端对象和路径 | 导入 target Jetty，再绑定。TP aware 显式获取并交换 TP | 手动 verbs 设置 RTR/RTS。CM 路径执行寻址、路由解析和请求响应 |
+| 本地内存 | 注册 segment | 注册 MR |
+| 远端内存访问准备 | 交换 segment 描述符并导入 | 交换远端地址和 rkey，按 verbs 操作使用 |
+| 就绪确认 | 双端绑定确认，可额外验证实际收发 | QP/CM 就绪确认，可额外验证实际收发 |
+
+TP 是 URMA 的传输路径对象，Jetty 的通信端点职责与路径管理分开。RDMA RC QP 的状态和远端连接参数则通过 verbs 或 CM 配置。内存 segment 与通信端点的创建/关联分别计量，普通 RC Jetty 建联可先于业务内存准备。
+
+总耗时差分布在资源创建、内存管理、路径选择、绑定或状态转换、协议握手及对端等待中。分析当前实测时，以各段原始样本和同边界的批次窗口判断占比。默认路径中的 TP 选择成本可能落入 import/bind，显式路径将部分工作前移到 get_tp 和额外信息交换，对照时同时检查这些阶段和整批时间。
 
 ## 批量测试与折线图
 
 使用 [批测配置与报告工具](tools/README.md) 扫描连接数、并行进程数和业务场景，输出 CSV、瓶颈摘要和按客户端、服务端分列的时延图。
+
+与 RDMA TCP/CM 合并对照时使用 `tools/cmtime_compare.py`。
+三个程序的正式结果均提供 `timing_begin version=1` 结果块、逐次纳秒样本和整批窗口。
+统一 CSV 标明阶段、原始操作、单次/异步/整批范围和包含关系，按原始样本计算 p50/p99。
+具体起止点与命令见 [统一输出说明](tools/README.md)。

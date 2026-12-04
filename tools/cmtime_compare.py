@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Normalize native URMA, RDMA/TCP and RDMA/CM timing blocks."""
+
+import argparse
+from collections import defaultdict
+import csv
+from pathlib import Path
+import sys
+
+from cmtime_report import distribution, phase_names
+
+
+# A phase groups related work. A metric names one measured boundary within it.
+METRICS = {
+    "create_id": ("addressing", "identity_create"),
+    "bind_addr": ("addressing", "source_bind"),
+    "resolve_addr": ("addressing", "address_resolve"),
+    "resolve_route": ("addressing", "route_resolve"),
+    "create_qp": ("endpoint", "endpoint_create"),
+    "create_jetty": ("endpoint", "endpoint_create"),
+    "init_qp_attr": ("endpoint", "init_attr"),
+    "init_qp": ("endpoint", "init_state"),
+    "rtr_qp_attr": ("endpoint", "rtr_attr"),
+    "rtr_qp": ("endpoint", "rtr_state"),
+    "rts_qp_attr": ("endpoint", "rts_attr"),
+    "rts_qp": ("endpoint", "rts_state"),
+    "alloc_seg_buffer": ("memory", "buffer_alloc"),
+    "init_seg_buffer": ("memory", "buffer_init"),
+    "alloc_token_id": ("memory", "token_alloc"),
+    "register_seg": ("memory", "memory_register"),
+    "import_seg": ("memory", "memory_import"),
+    "exchange_segments": ("peer_exchange", "memory_exchange"),
+    "exchange_ids": ("peer_exchange", "endpoint_exchange"),
+    "exchange_qp": ("peer_exchange", "endpoint_exchange"),
+    "get_tp": ("transport", "tp_get"),
+    "exchange_tps": ("peer_exchange", "tp_exchange"),
+    "import_jetty": ("transport", "endpoint_import"),
+    "bind_jetty": ("transport", "transport_bind"),
+    "cm_connect": ("transport", "cm_connect"),
+    "establish": ("transport", "establish"),
+    "peer_ready": ("synchronization", "ready_sync"),
+    "sync_bind_jetty": ("synchronization", "ready_sync"),
+    "sync_init": ("synchronization", "init_sync"),
+    "sync_create": ("synchronization", "create_sync"),
+    "sync_register_seg": ("synchronization", "register_sync"),
+    "sync_import_seg": ("synchronization", "memory_import_sync"),
+    "sync_get_tp": ("synchronization", "tp_sync"),
+    "sync_import_jetty": ("synchronization", "endpoint_import_sync"),
+    "batch_ready": ("overall", "batch_ready"),
+    "full_connect": ("overall", "full_connect"),
+    "local_setup": ("overall", "local_api_sum"),
+    "disconnect": ("teardown", "disconnect"),
+    "unbind_jetty": ("teardown", "transport_unbind"),
+    "unimport_jetty": ("teardown", "endpoint_unimport"),
+    "unimport_seg": ("teardown", "memory_unimport"),
+    "unregister_seg": ("teardown", "memory_unregister"),
+    "free_token_id": ("teardown", "token_free"),
+    "free_seg_buffer": ("teardown", "buffer_free"),
+    "destroy_qp": ("teardown", "endpoint_destroy"),
+    "delete_jetty": ("teardown", "endpoint_destroy"),
+    "destroy_id": ("teardown", "identity_destroy"),
+}
+CONFIG = ("stack", "mode", "role", "group", "connections", "tp_aware", "segment_bytes",
+          "shared_receive", "threads")
+DETAIL = ("phase", "metric", "operation", "scope", "relation", "parent")
+EXPECTED = ("endpoint_create", "init_attr", "init_state", "rtr_attr", "rtr_state",
+            "rts_attr", "rts_state", "memory_register", "memory_import", "endpoint_exchange",
+            "tp_get", "tp_exchange", "endpoint_import", "transport_bind", "cm_connect",
+            "ready_sync", "batch_ready", "address_resolve", "route_resolve")
+
+
+def read_blocks(path):
+    current = None
+    for line_number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+        fields = line.split()
+        if not fields:
+            continue
+        if fields[0] == "timing_begin":
+            if current is not None:
+                raise ValueError(f"{path}:{line_number} has nested timing blocks")
+            config = dict(field.split("=", 1) for field in fields[1:])
+            if config.pop("version", None) != "1":
+                raise ValueError(f"{path}:{line_number} has an unsupported timing schema")
+            if set(config) != set(CONFIG):
+                raise ValueError(f"{path}:{line_number} has an invalid timing configuration")
+            for name in ("connections", "tp_aware", "segment_bytes", "shared_receive", "threads"):
+                config[name] = int(config[name])
+                if config[name] < 0:
+                    raise ValueError(f"Negative {name}")
+            if config["stack"] not in ("urma", "rdma") or config["role"] not in ("client", "server"):
+                raise ValueError(f"{path}:{line_number} has an invalid stack/role")
+            valid_modes = ("tcp", "ub") if config["stack"] == "urma" else ("tcp", "cm", "socket")
+            if config["mode"] not in valid_modes:
+                raise ValueError(f"{path}:{line_number} has an invalid mode")
+            valid_groups = ("rc_rtp",) if config["stack"] == "urma" else ("qp_conn", "cm_conn", "socket")
+            if config["group"] not in valid_groups:
+                raise ValueError(f"{path}:{line_number} has an invalid result group")
+            if config["tp_aware"] not in (0, 1):
+                raise ValueError("tp_aware must be 0 or 1")
+            if config["shared_receive"] not in (0, 1) or config["threads"] < 1:
+                raise ValueError("Invalid shared_receive/threads configuration")
+            current = {"config": config, "samples": {}, "batch": {},
+                       "source": str(path.resolve()), "line": line_number}
+        elif fields[0] == "timing_end":
+            if current is None or fields[1:] != ["status=ok"]:
+                raise ValueError(f"{path}:{line_number} has a failed or unmatched timing block")
+            required = ("create_qp", "init_qp_attr", "init_qp", "rtr_qp_attr",
+                        "rtr_qp", "rts_qp_attr", "rts_qp")
+            if current["config"]["stack"] == "urma":
+                setup, teardown = phase_names(current["config"])
+                required = (*setup, *teardown, "local_setup")
+            if current["config"]["group"] in ("qp_conn", "rc_rtp"):
+                for name, samples in current["samples"].items():
+                    if len(samples) != current["config"]["connections"]:
+                        raise ValueError(f"{path}:{line_number} has an incomplete {name} series")
+                for name in required:
+                    if len(current["samples"].get(name, ())) != current["config"]["connections"]:
+                        raise ValueError(f"{path}:{line_number} has an incomplete {name} series")
+                if "batch_ready" not in current["batch"]:
+                    raise ValueError(f"{path}:{line_number} is missing batch_ready")
+            yield current
+            current = None
+        elif current is not None and fields[0] in ("stage_samples_ns", "stage_batch_ns"):
+            if len(fields) < 3 or fields[1] not in METRICS:
+                raise ValueError(f"{path}:{line_number} has an unknown timing metric")
+            values = [int(value) for value in fields[2:]]
+            if any(value < 0 for value in values):
+                raise ValueError(f"{path}:{line_number} has a negative duration")
+            if fields[0] == "stage_samples_ns":
+                current["samples"].setdefault(fields[1], []).extend(values)
+            else:
+                if len(values) != 1 or fields[1] in current["batch"]:
+                    raise ValueError(f"{path}:{line_number} has a duplicate or malformed batch metric")
+                current["batch"][fields[1]] = values[0]
+    if current is not None:
+        raise ValueError(f"{path} ends inside a timing block")
+
+
+def describe(config, operation, scope):
+    phase, metric = METRICS[operation]
+    parent = "batch_ready"
+    relation = "leaf"
+    if phase == "teardown":
+        parent = "none"
+    if operation in ("batch_ready", "full_connect", "local_setup"):
+        relation, parent = "inclusive", "none"
+    if config["mode"] == "cm":
+        if operation in ("resolve_addr", "resolve_route"):
+            scope, relation, parent = "async", "inclusive", "full_connect"
+        elif operation in ("create_id", "bind_addr"):
+            parent = "full_connect"
+        elif operation == "cm_connect":
+            scope, relation, parent = "async", "inclusive", "none"
+        elif operation in ("rtr_qp_attr", "rtr_qp", "rts_qp_attr", "rts_qp", "establish"):
+            parent = "cm_connect"
+        elif config["role"] == "server" and operation in ("create_qp", "init_qp_attr", "init_qp"):
+            parent = "cm_connect"
+        elif config["role"] == "server" and operation == "sync_init":
+            parent = "none"
+    return dict(zip(DETAIL, (phase, metric, operation, scope, relation, parent)))
+
+
+def absent_status(config, metric):
+    if metric in ("memory_register", "memory_import"):
+        return "disabled" if config["stack"] == "urma" else "not_measured"
+    if metric == "endpoint_exchange" and config["mode"] == "cm":
+        return "included_in_cm_connect"
+    if metric in ("tp_get", "tp_exchange") and config["stack"] == "urma" and not config["tp_aware"]:
+        return "provider_managed"
+    return "not_applicable"
+
+
+def normalize(blocks):
+    raw = []
+    groups = defaultdict(list)
+    runs = defaultdict(int)
+    for block_number, block in enumerate(blocks, 1):
+        config = block["config"]
+        config_key = tuple(config[name] for name in CONFIG)
+        runs[config_key] += 1
+        for kind, series in (("call", block["samples"]), ("batch", block["batch"])):
+            for operation, values in series.items():
+                details = describe(config, operation, kind)
+                if kind == "batch":
+                    values = [values]
+                for index, duration in enumerate(values, 1):
+                    raw.append({**config, **details, "source": block["source"], "block": block_number,
+                                "sample": index, "duration_ns": duration})
+                    groups[(*config_key, *(details[name] for name in DETAIL))].append(duration)
+    summary = []
+    present = defaultdict(set)
+    for key, samples in sorted(groups.items()):
+        config_key, detail_key = key[:len(CONFIG)], key[len(CONFIG):]
+        row = {**dict(zip(CONFIG, config_key)), **dict(zip(DETAIL, detail_key))}
+        present[config_key].add(row["metric"])
+        summary.append({**row, "status": "measured", "runs": runs[config_key],
+                        **distribution(samples, 1000), "min_us": min(samples) / 1000,
+                        "max_us": max(samples) / 1000})
+    for config_key, count in sorted(runs.items()):
+        config = dict(zip(CONFIG, config_key))
+        for metric in EXPECTED:
+            if metric not in present[config_key]:
+                phase = next(phase for phase, name in METRICS.values() if name == metric)
+                summary.append({**config, "phase": phase, "metric": metric,
+                                "status": absent_status(config, metric), "runs": count,
+                                "percentile_samples": 0})
+    return raw, summary
+
+
+def write_csv(path, rows, columns):
+    with path.open("w", encoding="utf-8-sig", newline="") as stream:
+        writer = csv.DictWriter(stream, columns)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("logs", nargs="+", type=Path, help="Raw process logs with timing_begin/end blocks")
+    parser.add_argument("--out", required=True, type=Path, help="Output directory for samples and summary CSV")
+    args = parser.parse_args()
+    try:
+        paths = dict.fromkeys(path.resolve() for path in args.logs)
+        blocks = [block for path in paths for block in read_blocks(path)]
+        if not blocks:
+            raise ValueError("No versioned timing blocks found. Rebuild the benchmark executables.")
+        raw, summary = normalize(blocks)
+        args.out.mkdir(parents=True, exist_ok=True)
+        write_csv(args.out / "samples.csv", raw,
+                  (*CONFIG, *DETAIL, "source", "block", "sample", "duration_ns"))
+        write_csv(args.out / "summary.csv", summary,
+                  (*CONFIG, *DETAIL, "status", "runs", "percentile_samples", "p50_us", "p99_us",
+                   "p99_tail_samples", "min_us", "max_us"))
+        print(f"{len(blocks)} blocks, {len(raw)} samples: {args.out}")
+        return 0
+    except (OSError, ValueError, KeyError) as exc:
+        print(exc, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -72,6 +72,11 @@ def benchmark_args(mode, server, timeout_ms, verify):
                      "--timeout-ms", str(timeout_ms)]
         if verify:
             mode_args.append("--verify")
+        if number("TP_AWARE", 0, 0, 1):
+            mode_args.append("--tp-aware")
+        segment_bytes = number("SEGMENT_BYTES", 0, 0, 4294967295)
+        if segment_bytes:
+            mode_args += ["--segment-bytes", str(segment_bytes)]
         if mode == "urma-ub":
             mode_args += ["--mgmt-proto", "ub"]
             if env("MGMT_ADDR"):
@@ -223,6 +228,8 @@ def run_sweep(mode, role):
     cooldown_every = number("COOLDOWN_EVERY", 20, 0, 1000000)
     cooldown = number("COOLDOWN_S", 60, 0, 3600)
     verify = bool(number("VERIFY", 0, 0, 1)) if mode.startswith("urma") else False
+    tp_aware = number("TP_AWARE", 0, 0, 1) if mode.startswith("urma") else 0
+    segment_bytes = number("SEGMENT_BYTES", 0, 0, 4294967295) if mode.startswith("urma") else 0
     default_ms = number("TIMEOUT_S", 120, 1, 3600) * 1000 if mode == "rdma-tcp" else 120000
     timeout_ms = number("TIMEOUT_MS", default_ms, 1, 3600000)
     timeout = number("RUN_TIMEOUT_S", (timeout_ms + 999) // 1000 + 120, 1, 7200)
@@ -284,6 +291,7 @@ def run_sweep(mode, role):
         log(f"MODE={mode} ROLE={role} COUNTS={first}..{last} REPEAT={repeat} LOG={logfile}")
         log("RESOURCES per_host: N business endpoints, N send queues, 1 shared receive queue, 1 shared completion queue")
         log(f"SETTLE={settle}s COOLDOWN={cooldown}s/{cooldown_every} VERIFY={int(verify)} SYNC_MODE={sync_mode}")
+        log(f"TP_AWARE={tp_aware} SEGMENT_BYTES={segment_bytes}")
         if sync_mode == "off":
             sweep_rounds(log, None, None)
         else:
@@ -291,8 +299,8 @@ def run_sweep(mode, role):
             with open_sync(server, sync_host, sync_port, wait_seconds) as peer:
                 peer.settimeout(max(timeout, wait_seconds) + settle + cooldown + 10)
                 with peer.makefile("rb") as reader:
-                    plan = (f"plan v1 {mode} {first} {last} {repeat} {base_id} {int(verify)} "
-                            f"{settle} {cooldown_every} {cooldown}")
+                    plan = (f"plan v2 {mode} {first} {last} {repeat} {base_id} {int(verify)} "
+                            f"{settle} {cooldown_every} {cooldown} {tp_aware} {segment_bytes}")
                     send(peer, plan)
                     expect(reader, plan)
                     sweep_rounds(log, peer, reader)

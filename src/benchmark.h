@@ -18,10 +18,21 @@ enum control_stage {
     STAGE_VERIFY,
     STAGE_DISCONNECT,
     STAGE_DELETE,
-    STAGE_SHUTDOWN
+    STAGE_SHUTDOWN,
+    STAGE_REGISTER_SEG,
+    STAGE_IMPORT_SEG,
+    STAGE_GET_TP,
+    STAGE_UNIMPORT_SEG
+};
+
+enum round_mode {
+    ROUND_WARMUP,
+    ROUND_MEASURE,
+    ROUND_MEASURE_LIVE,
+    ROUND_VERIFY
 };
 
 bool run_round(struct control *control, struct endpoint *ep, uint32_t count,
-               bool report, bool verify);
+               enum round_mode mode);
 
 #endif

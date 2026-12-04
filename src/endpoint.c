@@ -122,13 +122,22 @@ bool endpoint_close(struct endpoint *ep)
     }
     if (ep->verify_segment != NULL) {
         /* Deleting the receive queue first also covers a timed-out posted receive. */
-        if (ok && urma_ok(urma_unregister_seg(ep->verify_segment), "urma_unregister_seg")) {
-            free(ep->verify_buffer);
-        } else {
-            ok = false;
+        if (ok) {
+            uint64_t start = now_ns();
+            urma_status_t status = urma_unregister_seg(ep->verify_segment);
+            record_memory_sample(&ep->memory, SEGMENT_UNREGISTER, now_ns() - start,
+                                 status == URMA_SUCCESS);
+            ok = urma_ok(status, "urma_unregister_seg");
+            if (ok) {
+                ep->verify_segment = NULL;
+            }
         }
-    } else {
+    }
+    if (ep->verify_segment == NULL && ep->verify_buffer != NULL) {
+        uint64_t start = now_ns();
         free(ep->verify_buffer);
+        record_memory_sample(&ep->memory, BUFFER_FREE, now_ns() - start, true);
+        ep->verify_buffer = NULL;
     }
     if (ep->jfc != NULL) {
         ok = urma_ok(urma_delete_jfc(ep->jfc), "urma_delete_jfc") && ok;
@@ -145,22 +154,36 @@ bool endpoint_close(struct endpoint *ep)
 bool endpoint_post_receive(struct endpoint *ep, urma_jetty_t *jetty, bool server)
 {
     long page_size = sysconf(_SC_PAGESIZE);
-    if (page_size < 2 * MESSAGE_SIZE ||
-        posix_memalign(&ep->verify_buffer, (size_t)page_size, (size_t)page_size) != 0) {
+    if (page_size < 2 * MESSAGE_SIZE) {
+        fprintf(stderr, "Invalid page size for verification buffer\n");
+        return false;
+    }
+    size_t size = (size_t)page_size;
+    ep->memory.bytes = size;
+    uint64_t start = now_ns();
+    int alloc_status = posix_memalign(&ep->verify_buffer, size, size);
+    record_memory_sample(&ep->memory, BUFFER_ALLOC, now_ns() - start, alloc_status == 0);
+    if (alloc_status != 0) {
         fprintf(stderr, "Allocate verification buffer failed\n");
         return false;
     }
 
-    memset(ep->verify_buffer, 0, (size_t)page_size);
+    start = now_ns();
+    memset(ep->verify_buffer, 0, size);
     memcpy(ep->verify_buffer, server ? server_message : client_message, MESSAGE_SIZE);
+    record_memory_sample(&ep->memory, BUFFER_INIT, now_ns() - start, true);
     urma_seg_cfg_t cfg = {
         .va = (uintptr_t)ep->verify_buffer,
-        .len = (uint64_t)page_size,
+        .len = size,
         .flag.bs.access = URMA_ACCESS_LOCAL_ONLY
     };
+    start = now_ns();
     ep->verify_segment = urma_register_seg(ep->context, &cfg);
+    int register_errno = errno;
+    record_memory_sample(&ep->memory, SEGMENT_REGISTER, now_ns() - start,
+                         ep->verify_segment != NULL);
     if (ep->verify_segment == NULL) {
-        fprintf(stderr, "urma_register_seg failed (errno %d)\n", errno);
+        fprintf(stderr, "urma_register_seg failed (errno %d)\n", register_errno);
         return false;
     }
 

@@ -16,7 +16,9 @@ python3 tools/cmtime_sweep.py cmtime.local.json --dry-run
 python3 tools/cmtime_sweep.py cmtime.local.json --scenario idle --out runs/idle
 ```
 
-脚本为所有配置轮次预分配端口，用 `ss` 等待服务端监听后启动对应客户端。各轮日志、端口、配置及进程退出码保存在结果目录。默认一轮失败就停止，使用 `--keep-going` 可以继续剩余轮次。每次测试使用新的结果目录。
+脚本为所有配置轮次预分配端口，用 `ss` 等待服务端监听后启动对应客户端。调度终端实时显示两端的输出，每行用 `[server-001]` 或 `[client-001]` 标记角色及进程编号。各轮原始日志、端口、配置及进程退出码保存在结果目录。默认一轮失败就停止，使用 `--keep-going` 可以继续剩余轮次。每次测试使用新的结果目录。
+
+配置 `"live_metrics": true` 后，脚本会给两端的 `urma_cmtime` 传入 `--live-metrics`。终端会在正式批次各阶段结束时打印 `ok`、`failed`、`skipped` 和 `min_us`、`avg_us`、`max_us`、`sum_us`、`total_us`，也会打印端点交换和批量就绪的耗时。启用前在两端重新构建 `urma_cmtime`。跨场景比较批量就绪时间时保持该设置一致。报告脚本使用最终统计表生成 CSV 和图表。
 
 ### 公知 Jetty 批测
 
@@ -38,6 +40,11 @@ python3 tools/cmtime_report.py runs/tcp runs/ub --out runs/compare
 
 CSV 与瓶颈报告记录 `mgmt_proto`，图例同时展示场景和管理通道，
 可在相同连接数、进程对数和业务场景下比较 TCP 与 UB。
+配置顶层可设置 `"tp_aware": true`、`"segment_bytes": 4096`，会向双端传入
+`--tp-aware --segment-bytes 4096`。默认值为 false 和 0。调度记录、CSV 和图例保留
+这两项配置，报告按各自配置聚合。对照自动 TP 与显式 TP 时使用独立结果目录。
+新日志还保留 `stage_batch_ns`，对应 segment/TP 交换和各阶段同步的整批耗时。
+这些批量指标在 `summary.csv` 中按跨轮样本计算 p50/p99。
 历史日志按 TCP 处理。UB 批测的管理寻址和就绪检查均使用 EID、Jetty ID
 和进程日志。
 
@@ -80,11 +87,70 @@ python3 tools/cmtime_report.py --transcript ../test_result.md --label recorded-1
 | --- | --- |
 | `rounds.csv` | 轮次是否双端完整成功、失败或未执行的原因 |
 | `processes.csv` | 双端进程的连接就绪、标识交换和初始化耗时、连接速率及收发验证结果 |
-| `stages.csv` | 各进程逐阶段的计数、最小、平均、最大、累计和总耗时 |
-| `summary.csv` | 按场景、每进程连接数、并发进程对数、端别汇总的有效轮次及统计 |
+| `stages.csv` | 各进程逐阶段计数、p50、p99、均值和整阶段耗时 |
+| `summary.csv` | 同场景、并发配置和端别的合并分位数、样本数和有效轮次 |
+| `memory.csv` | 各进程缓冲区管理的逐次耗时及操作状态 |
+| `memory_summary.csv` | 按用途、字节数、端别和测试配置聚合的内存操作 p50 和 p99 |
 | `bottlenecks.md` | 每个配置的最慢建连步骤、最慢拆连步骤和批量就绪数据 |
 | `plots/*.png` | 固定一维并发参数，沿另一维比较场景。区分服务端和客户端 |
 
-每个阶段的聚合均值按成功调用次数加权。批量就绪图对每一轮、每一端取各进程自己记录的 `batch_ready_us` 最大值，再对有效轮次求均值，表示最慢进程的批次就绪耗时。阶段图的纵轴使用对称对数刻度，小于 1 µs 的区域为线性。阶段完整、双端退出成功且通过所要求验证的轮次进入图表。历史日志导入使用记录中的阶段计数和验证标记。只有一个实测配置时显示测量点。
+阶段分位数由完整成功轮次的原始纳秒样本合并后直接计算。终端显示每进程的分位数，原始样本保存在轮次日志。历史日志仍可导入，缺少逐次样本的配置在阶段分位数列留空，并保留阶段均值。批量就绪图先按每轮、每端取并发进程的 `batch_ready_us` 最大值，再对这些轮次值取分位数。支持原始样本的配置分别输出 p50 和 p99 图。
+
+`percentile_samples` 是分位数的实际样本数，`p99_tail_samples` 是排序后 p99 秩之后的样本数。小批次和每进程只执行一次的 segment 操作尤其需要多轮采样。固定并发配置，采集约 1,000 个样本时，p99 秩之后约有 10 个样本。判断复现性时同时看不同轮次的结果。
 
 图表和报表的测量值均来自 `urma_cmtime`。业务启停日志只用于排查调度状态。
+
+## URMA、RDMA TCP、RDMA CM 统一输出
+
+新版三个程序在正式结果后输出 `timing_begin`、纳秒样本及 `timing_end`。
+URMA 的 `mode=tcp/ub` 表示管理通道，业务端点均使用 RC/RTP Jetty。
+RDMA 的 `mode=tcp/cm` 表示手动 verbs 配合 TCP 交换，或 RDMA CM 建联。
+
+双端重新编译后，保存各进程的完整原始日志，再合并分析。
+
+```sh
+python3 tools/cmtime_compare.py urma-tcp-client.log urma-ub-client.log \
+  rdma-tcp-client.log rdma-cm-client.log --out runs/unified
+```
+
+输出 `samples.csv` 保留纳秒整数、来源、结果块和样本编号。
+`summary.csv` 使用相同配置下的原始样本计算 p50、p99、样本数和有效结果块数。
+配置包括 stack、mode、端别、结果组、连接数、TP 模式、segment 大小、
+共享接收队列设置和工作线程数。当前结构版本为 `version=1`。
+RDMA 的真实 QP 结果组为 `qp_conn`，模拟 QP 的 `cm_conn` 和普通 socket 另有组标识。
+
+| 字段 | 含义 |
+| --- | --- |
+| `phase` | 寻址、端点准备、内存、信息交换、传输建立、同步、总窗口或拆除 |
+| `metric` | 用于横向对照的统一名称，例如 endpoint_create、rtr_attr、ready_sync |
+| `operation` | 实际操作，例如 create_jetty、create_qp、rdma_init_qp_attr 对应的 rtr_qp_attr |
+| `scope` | call 为单次本地操作，async 为提交到异步完成，batch 为整批墙钟 |
+| `relation / parent` | leaf 标记子操作，inclusive 标记包含内部工作的窗口，parent 指出所属窗口 |
+| `status` | measured、disabled、not_measured、not_applicable、provider_managed 或 included_in_cm_connect |
+
+### 可对照的阶段与完成点
+
+| 阶段 | RDMA TCP | RDMA CM |
+| --- | --- | --- |
+| QP 创建 | ibv_create_qp | ibv_create_qp |
+| INIT/RTR/RTS 属性准备 | 模板复制、按连接填写 QPN/PSN | rdma_init_qp_attr |
+| INIT/RTR/RTS 状态转换 | ibv_modify_qp | ibv_modify_qp |
+| 远端参数与握手 | exchange_qp 批量交换 | cm_connect 异步请求响应窗口 |
+| 最终确认 | peer_ready | 本端连接完成后的 OOB CONNECT 同步，记录为 peer_ready |
+| batch_ready | 开始创建本批 QP → 双端就绪确认结束 | 开始创建本批 QP → 双端就绪确认结束 |
+| full_connect | 同该模式的原始整批窗口 | 保留从 CM ID 创建前开始的原始窗口，包含寻址和路由解析 |
+
+两侧属性准备阶段各自执行实际配置逻辑。TCP 的参数交换与 CM 的本地属性准备在表中分别展示。
+CM 客户端的 cm_connect 包含 RTR/RTS 属性准备、状态转换和 establish。
+服务端的 cm_connect 从每条 CONNECT_REQUEST 开始，到对应 ESTABLISHED，
+包含本端 QP 创建与配置。父窗口和内部操作均有独立行，求总量时按边界选择窗口。
+各阶段分位数按原始样本计算，总窗口直接使用其墙钟样本。
+
+URMA 的 batch_ready 从业务 Jetty 创建开始，到双端绑定确认结束。
+启用 segment 时，该窗口包含额外内存准备，配置列会记录大小。
+与当前 RDMA QP 建联基线对照时使用 segment_bytes=0。
+RDMA MR 注册在当前基线中标为 not_measured，URMA 独有的 Jetty 导入和 TP 操作保留独立指标。
+零条连接的 TCP 结果仅用于空批次开销参考。
+
+统一脚本要求完整的版本化结果块，缺失样本或失败的结果块会报错。
+历史汇总日志继续使用原来的分析工具，新增边界和分位数需要重新采集。

@@ -8,23 +8,44 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 enum step {
     CREATE_JETTY,
+    ALLOC_SEG_BUFFER,
+    INIT_SEG_BUFFER,
+    ALLOC_TOKEN_ID,
+    REGISTER_SEG,
+    IMPORT_SEG,
+    GET_TP,
     IMPORT_JETTY,
     BIND_JETTY,
     UNBIND_JETTY,
     UNIMPORT_JETTY,
+    UNIMPORT_SEG,
+    UNREGISTER_SEG,
+    FREE_TOKEN_ID,
+    FREE_SEG_BUFFER,
     DELETE_JETTY,
     STEP_COUNT
 };
 
 static const char *const step_name[] = {
     [CREATE_JETTY] = "create_jetty",
+    [ALLOC_SEG_BUFFER] = "alloc_seg_buffer",
+    [INIT_SEG_BUFFER] = "init_seg_buffer",
+    [ALLOC_TOKEN_ID] = "alloc_token_id",
+    [REGISTER_SEG] = "register_seg",
+    [IMPORT_SEG] = "import_seg",
+    [GET_TP] = "get_tp",
     [IMPORT_JETTY] = "import_jetty",
     [BIND_JETTY] = "bind_jetty",
     [UNBIND_JETTY] = "unbind_jetty",
     [UNIMPORT_JETTY] = "unimport_jetty",
+    [UNIMPORT_SEG] = "unimport_seg",
+    [UNREGISTER_SEG] = "unregister_seg",
+    [FREE_TOKEN_ID] = "free_token_id",
+    [FREE_SEG_BUFFER] = "free_seg_buffer",
     [DELETE_JETTY] = "delete_jetty"
 };
 
@@ -33,6 +54,13 @@ struct connection {
     urma_target_jetty_t *target;
     urma_rjetty_t descriptor;
     bool bound;
+    void *buffer;
+    urma_target_seg_t *local_segment;
+    urma_target_seg_t *remote_segment;
+    urma_token_id_t *token_id;
+    urma_seg_t segment_descriptor;
+    urma_tp_info_t tp;
+    urma_active_tp_cfg_t active;
 };
 
 struct step_stats {
@@ -42,9 +70,57 @@ struct step_stats {
     uint64_t max;
     uint64_t sum;
     uint64_t total;
+    uint64_t *samples;
 };
 
+enum batch_stage {
+    EXCHANGE_SEGMENTS, EXCHANGE_TPS, SYNC_CREATE, SYNC_REGISTER_SEG,
+    SYNC_IMPORT_SEG, SYNC_GET_TP, SYNC_IMPORT_JETTY, SYNC_BIND_JETTY, BATCH_STAGE_COUNT
+};
+
+static const char *const batch_name[] = {
+    "exchange_segments", "exchange_tps", "sync_create", "sync_register_seg",
+    "sync_import_seg", "sync_get_tp", "sync_import_jetty", "sync_bind_jetty"
+};
+
+struct batch_timing {
+    uint64_t duration[BATCH_STAGE_COUNT];
+    bool attempted[BATCH_STAGE_COUNT];
+};
+
+static bool timed_phase(struct control *control, uint32_t phase, bool ok,
+                         struct batch_timing *timing, enum batch_stage stage)
+{
+    uint64_t start = now_ns();
+    bool result = control_phase(control, phase, ok);
+    timing->duration[stage] = now_ns() - start;
+    timing->attempted[stage] = true;
+    return result;
+}
+
 typedef unsigned char wire_id[URMA_EID_SIZE + 2 * sizeof(uint32_t)];
+typedef unsigned char wire_segment[URMA_EID_SIZE + 7 * sizeof(uint32_t)];
+typedef uint32_t wire_tp[3];
+
+static bool step_enabled(const struct endpoint *ep, enum step step)
+{
+    switch (step) {
+    case GET_TP:
+        return ep->tp_aware;
+    case ALLOC_SEG_BUFFER:
+    case INIT_SEG_BUFFER:
+    case ALLOC_TOKEN_ID:
+    case REGISTER_SEG:
+    case IMPORT_SEG:
+    case UNIMPORT_SEG:
+    case UNREGISTER_SEG:
+    case FREE_TOKEN_ID:
+    case FREE_SEG_BUFFER:
+        return ep->segment_bytes != 0;
+    default:
+        return true;
+    }
+}
 
 static void encode_id(wire_id wire, const urma_jetty_id_t *id)
 {
@@ -81,6 +157,58 @@ static bool exchange_ids(struct control *control, struct connection *connections
     return true;
 }
 
+static bool exchange_segments(struct control *control, struct connection *connections, uint32_t count,
+                               void *local_buffer, void *remote_buffer)
+{
+    wire_segment *local = local_buffer, *remote = remote_buffer;
+    for (uint32_t i = 0; i < count; ++i) {
+        const urma_seg_t *s = &connections[i].local_segment->seg;
+        uint32_t fields[] = {htonl(s->ubva.uasid), htonl((uint32_t)(s->ubva.va >> 32)),
+            htonl((uint32_t)s->ubva.va), htonl((uint32_t)(s->len >> 32)), htonl((uint32_t)s->len),
+            htonl(s->attr.value), htonl(s->token_id)};
+        memcpy(local[i], s->ubva.eid.raw, URMA_EID_SIZE);
+        memcpy(local[i] + URMA_EID_SIZE, fields, sizeof(fields));
+    }
+    if (control_exchange(control, local, remote, count * sizeof(*local)) != 0) {
+        return false;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        urma_seg_t *s = &connections[i].segment_descriptor;
+        uint32_t fields[7];
+        memcpy(s->ubva.eid.raw, remote[i], URMA_EID_SIZE);
+        memcpy(fields, remote[i] + URMA_EID_SIZE, sizeof(fields));
+        s->ubva.uasid = ntohl(fields[0]);
+        s->ubva.va = ((uint64_t)ntohl(fields[1]) << 32) | ntohl(fields[2]);
+        s->len = ((uint64_t)ntohl(fields[3]) << 32) | ntohl(fields[4]);
+        s->attr.value = ntohl(fields[5]);
+        s->token_id = ntohl(fields[6]);
+    }
+    return true;
+}
+
+static bool exchange_tps(struct control *control, struct connection *connections, uint32_t count,
+                         void *local_buffer, void *remote_buffer)
+{
+    wire_tp *local = local_buffer, *remote = remote_buffer;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint64_t handle = connections[i].tp.tp_handle;
+        connections[i].active.tp_handle = handle;
+        connections[i].active.tp_attr.tx_psn = (uint32_t)random();
+        local[i][0] = htonl((uint32_t)(handle >> 32));
+        local[i][1] = htonl((uint32_t)handle);
+        local[i][2] = htonl(connections[i].active.tp_attr.tx_psn);
+    }
+    if (control_exchange(control, local, remote, count * sizeof(*local)) != 0) {
+        return false;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        connections[i].active.peer_tp_handle =
+            ((uint64_t)ntohl(remote[i][0]) << 32) | ntohl(remote[i][1]);
+        connections[i].active.tp_attr.rx_psn = ntohl(remote[i][2]);
+    }
+    return true;
+}
+
 static void record_success(struct step_stats *stats, uint64_t duration)
 {
     if (stats->succeeded == 0 || duration < stats->min) {
@@ -90,8 +218,40 @@ static void record_success(struct step_stats *stats, uint64_t duration)
         stats->max = duration;
     }
 
+    if (stats->samples != NULL) {
+        stats->samples[stats->succeeded] = duration;
+    }
     ++stats->succeeded;
     stats->sum += duration;
+}
+
+static int compare_duration(const void *left, const void *right)
+{
+    uint64_t a = *(const uint64_t *)left;
+    uint64_t b = *(const uint64_t *)right;
+    return (a > b) - (a < b);
+}
+
+static void print_samples(const char *phase, uint64_t *samples, uint32_t count)
+{
+    enum { SAMPLES_PER_LINE = 128 };
+    if (count == 0) {
+        return;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (i % SAMPLES_PER_LINE == 0) {
+            printf("stage_samples_ns %s", phase);
+        }
+        printf(" %" PRIu64, samples[i]);
+        if ((i + 1) % SAMPLES_PER_LINE == 0 || i + 1 == count) {
+            putchar('\n');
+        }
+    }
+    qsort(samples, count, sizeof(*samples), compare_duration);
+    uint32_t p50_index = (count + 1) / 2 - 1;
+    uint32_t p99_index = count - count / 100 - 1;
+    printf("stage_percentiles %s samples=%u p50_us=%.3f p99_us=%.3f\n",
+           phase, count, samples[p50_index] / 1000.0, samples[p99_index] / 1000.0);
 }
 
 static urma_status_t run_operation(struct endpoint *ep, struct connection *conn, enum step step)
@@ -101,11 +261,53 @@ static urma_status_t run_operation(struct endpoint *ep, struct connection *conn,
     case CREATE_JETTY:
         conn->jetty = urma_create_jetty(ep->context, &ep->jetty_cfg);
         return conn->jetty != NULL ? URMA_SUCCESS : URMA_FAIL;
+    case ALLOC_SEG_BUFFER: {
+        long page_size = sysconf(_SC_PAGESIZE);
+        if (page_size <= 0) {
+            return URMA_FAIL;
+        }
+        int rc = posix_memalign(&conn->buffer, (size_t)page_size, ep->segment_bytes);
+        errno = rc;
+        return rc == 0 ? URMA_SUCCESS : URMA_FAIL;
+    }
+    case INIT_SEG_BUFFER:
+        memset(conn->buffer, 0, ep->segment_bytes);
+        return URMA_SUCCESS;
+    case ALLOC_TOKEN_ID:
+        conn->token_id = urma_alloc_token_id(ep->context);
+        return conn->token_id != NULL ? URMA_SUCCESS : URMA_FAIL;
+    case REGISTER_SEG: {
+        urma_seg_cfg_t cfg = {.va = (uintptr_t)conn->buffer, .len = ep->segment_bytes,
+            .flag.bs.access = URMA_ACCESS_READ | URMA_ACCESS_WRITE,
+            .flag.bs.token_policy = URMA_TOKEN_NONE, .flag.bs.token_id_valid = URMA_TOKEN_ID_VALID,
+            .token_id = conn->token_id};
+        conn->local_segment = urma_register_seg(ep->context, &cfg);
+        return conn->local_segment != NULL ? URMA_SUCCESS : URMA_FAIL;
+    }
+    case IMPORT_SEG: {
+        urma_import_seg_flag_t flag = {.bs.access = URMA_ACCESS_READ | URMA_ACCESS_WRITE,
+                                      .bs.mapping = URMA_SEG_NOMAP};
+        conn->remote_segment = urma_import_seg(ep->context, &conn->segment_descriptor, &ep->token, 0, flag);
+        return conn->remote_segment != NULL ? URMA_SUCCESS : URMA_FAIL;
+    }
+    case GET_TP: {
+        urma_get_tp_cfg_t cfg = {.flag.bs.rtp = 1, .trans_mode = URMA_TM_RC,
+            .local_eid = conn->jetty->jetty_id.eid, .peer_eid = conn->descriptor.jetty_id.eid};
+        uint32_t count = 1;
+        status = urma_get_tp_list(ep->context, &cfg, &count, &conn->tp);
+        return status == URMA_SUCCESS && count == 1 ? URMA_SUCCESS : URMA_FAIL;
+    }
     case IMPORT_JETTY:
-        conn->target = urma_import_jetty(ep->context, &conn->descriptor, &ep->token);
+        conn->target = ep->tp_aware ?
+            urma_import_jetty_ex(ep->context, &conn->descriptor, &ep->token, &conn->active) :
+            urma_import_jetty(ep->context, &conn->descriptor, &ep->token);
         return conn->target != NULL ? URMA_SUCCESS : URMA_FAIL;
     case BIND_JETTY:
-        status = urma_bind_jetty(conn->jetty, conn->target);
+        status = ep->tp_aware ? urma_bind_jetty_ex(conn->jetty, conn->target, &conn->active) :
+                               urma_bind_jetty(conn->jetty, conn->target);
+        if (ep->tp_aware && status == URMA_EEXIST) {
+            status = URMA_SUCCESS;
+        }
         conn->bound = status == URMA_SUCCESS;
         return status;
     case UNBIND_JETTY:
@@ -126,6 +328,28 @@ static urma_status_t run_operation(struct endpoint *ep, struct connection *conn,
             conn->jetty = NULL;
         }
         return status;
+    case UNIMPORT_SEG:
+        status = urma_unimport_seg(conn->remote_segment);
+        if (status == URMA_SUCCESS) {
+            conn->remote_segment = NULL;
+        }
+        return status;
+    case UNREGISTER_SEG:
+        status = urma_unregister_seg(conn->local_segment);
+        if (status == URMA_SUCCESS) {
+            conn->local_segment = NULL;
+        }
+        return status;
+    case FREE_SEG_BUFFER:
+        free(conn->buffer);
+        conn->buffer = NULL;
+        return URMA_SUCCESS;
+    case FREE_TOKEN_ID:
+        status = urma_free_token_id(conn->token_id);
+        if (status == URMA_SUCCESS) {
+            conn->token_id = NULL;
+        }
+        return status;
     case STEP_COUNT:
         break;
     }
@@ -141,14 +365,45 @@ static bool operation_needed(const struct connection *conn, enum step step)
         return conn->target != NULL && !conn->bound;
     case DELETE_JETTY:
         return conn->jetty != NULL && !conn->bound;
+    case UNIMPORT_SEG:
+        return conn->remote_segment != NULL;
+    case UNREGISTER_SEG:
+        return conn->local_segment != NULL;
+    case FREE_SEG_BUFFER:
+        return conn->buffer != NULL && conn->local_segment == NULL;
+    case FREE_TOKEN_ID:
+        return conn->token_id != NULL && conn->local_segment == NULL;
     default:
         return true;
     }
 }
 
-static bool run_step(struct endpoint *ep, struct connection *connections, uint32_t count,
-                     enum step step, struct step_stats *stats)
+static void print_live_step(enum step step, const struct step_stats *stats, uint32_t count)
 {
+    uint32_t attempted = stats->succeeded + stats->failed;
+
+    if (attempted == 0) {
+        return;
+    }
+
+    printf("live %s ok=%u failed=%u skipped=%u", step_name[step],
+           stats->succeeded, stats->failed, count - attempted);
+    if (stats->succeeded > 0) {
+        printf(" min_us=%.3f avg_us=%.3f max_us=%.3f sum_us=%.3f",
+               stats->min / 1000.0, stats->sum / (1000.0 * stats->succeeded),
+               stats->max / 1000.0, stats->sum / 1000.0);
+    } else {
+        printf(" min_us=- avg_us=- max_us=- sum_us=-");
+    }
+    printf(" total_us=%.3f\n", stats->total / 1000.0);
+}
+
+static bool run_step(struct endpoint *ep, struct connection *connections, uint32_t count,
+                     enum step step, struct step_stats *stats, bool live_metrics)
+{
+    if (!step_enabled(ep, step)) {
+        return true;
+    }
     uint64_t start = now_ns();
     for (uint32_t i = 0; i < count; ++i) {
         if (!operation_needed(&connections[i], step)) {
@@ -174,16 +429,22 @@ static bool run_step(struct endpoint *ep, struct connection *connections, uint32
         }
     }
     stats->total = now_ns() - start;
+    if (live_metrics) {
+        print_live_step(step, stats, count);
+    }
     return stats->failed == 0;
 }
 
-static void print_stats(const struct step_stats stats[STEP_COUNT], uint32_t count,
+static void print_stats(const struct endpoint *ep, const struct step_stats stats[STEP_COUNT], uint32_t count,
                         uint64_t exchange_ns, bool exchanged, uint64_t ready_ns, bool ready)
 {
     printf("%-17s %9s %9s %9s %12s %12s %12s %12s %12s\n",
            "stage", "ok", "failed", "skipped", "min (us)", "avg (us)", "max (us)",
            "sum (us)", "total (us)");
     for (enum step step = CREATE_JETTY; step < STEP_COUNT; ++step) {
+        if (!step_enabled(ep, step)) {
+            continue;
+        }
         const struct step_stats *s = &stats[step];
         printf("%-17s %9u %9u %9u", step_name[step], s->succeeded, s->failed,
                count - s->succeeded - s->failed);
@@ -214,11 +475,31 @@ static void print_stats(const struct step_stats stats[STEP_COUNT], uint32_t coun
 
 static bool establish(struct control *control, struct endpoint *ep, struct connection *connections,
                       uint32_t count, wire_id *local, wire_id *remote, struct step_stats stats[],
-                      uint64_t *exchange_ns, bool *exchanged)
+                      uint64_t *exchange_ns, bool *exchanged, bool live_metrics, struct batch_timing *timing)
 {
-    bool ok = run_step(ep, connections, count, CREATE_JETTY, &stats[CREATE_JETTY]);
-    if (!control_phase(control, STAGE_CREATE, ok)) {
+    bool ok = run_step(ep, connections, count, CREATE_JETTY, &stats[CREATE_JETTY], live_metrics);
+    if (!timed_phase(control, STAGE_CREATE, ok, timing, SYNC_CREATE)) {
         return false;
+    }
+    if (ep->segment_bytes != 0) {
+        ok = run_step(ep, connections, count, ALLOC_SEG_BUFFER, &stats[ALLOC_SEG_BUFFER], live_metrics) &&
+             run_step(ep, connections, count, INIT_SEG_BUFFER, &stats[INIT_SEG_BUFFER], live_metrics) &&
+             run_step(ep, connections, count, ALLOC_TOKEN_ID, &stats[ALLOC_TOKEN_ID], live_metrics) &&
+             run_step(ep, connections, count, REGISTER_SEG, &stats[REGISTER_SEG], live_metrics);
+        if (!timed_phase(control, STAGE_REGISTER_SEG, ok, timing, SYNC_REGISTER_SEG)) {
+            return false;
+        }
+        uint64_t start = now_ns();
+        ok = exchange_segments(control, connections, count, local, remote);
+        timing->duration[EXCHANGE_SEGMENTS] = now_ns() - start;
+        timing->attempted[EXCHANGE_SEGMENTS] = true;
+        if (!ok) {
+            return false;
+        }
+        ok = run_step(ep, connections, count, IMPORT_SEG, &stats[IMPORT_SEG], live_metrics);
+        if (!timed_phase(control, STAGE_IMPORT_SEG, ok, timing, SYNC_IMPORT_SEG)) {
+            return false;
+        }
     }
     uint64_t start = now_ns();
     *exchanged = exchange_ids(control, connections, count, local, remote);
@@ -226,36 +507,71 @@ static bool establish(struct control *control, struct endpoint *ep, struct conne
     if (!*exchanged) {
         return false;
     }
+    if (live_metrics) {
+        printf("live exchange_ids connections=%u total_us=%.3f\n", count, *exchange_ns / 1000.0);
+    }
 
-    ok = run_step(ep, connections, count, IMPORT_JETTY, &stats[IMPORT_JETTY]);
-    if (!control_phase(control, STAGE_IMPORT, ok)) {
+    if (ep->tp_aware) {
+        ok = run_step(ep, connections, count, GET_TP, &stats[GET_TP], live_metrics);
+        if (!timed_phase(control, STAGE_GET_TP, ok, timing, SYNC_GET_TP)) {
+            return false;
+        }
+        start = now_ns();
+        ok = exchange_tps(control, connections, count, local, remote);
+        timing->duration[EXCHANGE_TPS] = now_ns() - start;
+        timing->attempted[EXCHANGE_TPS] = true;
+        if (!ok) {
+            return false;
+        }
+    }
+    ok = run_step(ep, connections, count, IMPORT_JETTY, &stats[IMPORT_JETTY], live_metrics);
+    if (!timed_phase(control, STAGE_IMPORT, ok, timing, SYNC_IMPORT_JETTY)) {
         return false;
     }
-    ok = run_step(ep, connections, count, BIND_JETTY, &stats[BIND_JETTY]);
-    return control_phase(control, STAGE_BIND, ok);
+    ok = run_step(ep, connections, count, BIND_JETTY, &stats[BIND_JETTY], live_metrics);
+    return timed_phase(control, STAGE_BIND, ok, timing, SYNC_BIND_JETTY);
 }
 
-bool run_round(struct control *control, struct endpoint *ep, uint32_t count, bool report, bool verify)
+bool run_round(struct control *control, struct endpoint *ep, uint32_t count, enum round_mode mode)
 {
+    bool live_metrics = mode == ROUND_MEASURE_LIVE;
+    bool measured = mode == ROUND_MEASURE || live_metrics;
     struct connection *connections = calloc(count, sizeof(*connections));
-    wire_id *local = calloc(count, sizeof(*local));
-    wire_id *remote = calloc(count, sizeof(*remote));
-    bool allocated = connections != NULL && local != NULL && remote != NULL;
+    /* Reuse scratch storage for ID, segment and TP exchanges. */
+    wire_id *local = calloc(count, sizeof(wire_segment));
+    wire_id *remote = calloc(count, sizeof(wire_segment));
+    /* One series per phase, plus the sum of enabled setup calls per connection. */
+    uint64_t *samples = measured ? calloc((size_t)(STEP_COUNT + 1) * count, sizeof(*samples)) : NULL;
+    bool allocated = connections != NULL && local != NULL && remote != NULL &&
+                     (!measured || samples != NULL);
     if (!allocated) {
         fprintf(stderr, "Allocate benchmark state for %u connections failed\n", count);
     }
     bool ok = control_phase(control, STAGE_ALLOCATE, allocated);
     if (ok) {
         struct step_stats stats[STEP_COUNT] = {0};
+        if (measured) {
+            for (enum step step = CREATE_JETTY; step < STEP_COUNT; ++step) {
+                stats[step].samples = samples + (size_t)step * count;
+            }
+        }
         uint64_t exchange_ns = 0;
         bool exchanged = false;
+        struct batch_timing timing = {0};
         uint64_t start = now_ns();
         bool ready = establish(control, ep, connections, count, local, remote,
-                               stats, &exchange_ns, &exchanged);
+                               stats, &exchange_ns, &exchanged, live_metrics, &timing);
         uint64_t ready_ns = now_ns() - start;
         ok = ready;
+        if (live_metrics && ready) {
+            printf("live batch_ready connections=%u total_us=%.3f", count, ready_ns / 1000.0);
+            if (ready_ns > 0) {
+                printf(" connections_per_s=%.3f", count * 1e9 / ready_ns);
+            }
+            printf("\n");
+        }
 
-        if (ok && verify) {
+        if (ok && mode == ROUND_VERIFY) {
             struct connection *conn = &connections[0];
             ok = endpoint_post_receive(ep, conn->jetty, control->server);
             ok = control_phase(control, STAGE_RECEIVE, ok);
@@ -266,17 +582,69 @@ bool run_round(struct control *control, struct endpoint *ep, uint32_t count, boo
             }
         }
 
-        bool unbound = run_step(ep, connections, count, UNBIND_JETTY, &stats[UNBIND_JETTY]);
-        bool unimported = run_step(ep, connections, count, UNIMPORT_JETTY, &stats[UNIMPORT_JETTY]);
+        bool unbound = run_step(ep, connections, count, UNBIND_JETTY, &stats[UNBIND_JETTY], live_metrics);
+        bool unimported = run_step(ep, connections, count, UNIMPORT_JETTY, &stats[UNIMPORT_JETTY], live_metrics);
         bool released = control_phase(control, STAGE_DISCONNECT, unbound && unimported);
-        bool deleted = run_step(ep, connections, count, DELETE_JETTY, &stats[DELETE_JETTY]);
+        bool deleted = run_step(ep, connections, count, DELETE_JETTY, &stats[DELETE_JETTY], live_metrics);
+        if (ep->segment_bytes != 0) {
+            bool segments = run_step(ep, connections, count, UNIMPORT_SEG, &stats[UNIMPORT_SEG], live_metrics);
+            /* Keep local registrations alive until both peers release their imports. */
+            segments = control_phase(control, STAGE_UNIMPORT_SEG, segments);
+            if (segments) {
+                segments = run_step(ep, connections, count, UNREGISTER_SEG, &stats[UNREGISTER_SEG], live_metrics);
+                segments = run_step(ep, connections, count, FREE_TOKEN_ID, &stats[FREE_TOKEN_ID], live_metrics) &&
+                           segments;
+                segments = run_step(ep, connections, count, FREE_SEG_BUFFER, &stats[FREE_SEG_BUFFER], live_metrics) &&
+                           segments;
+            }
+            released = released && segments;
+        }
         ok = control_phase(control, STAGE_DELETE, deleted) && released && ok;
 
-        if (report) {
-            print_stats(stats, count, exchange_ns, exchanged, ready_ns, ready);
+        if (measured) {
+            printf("timing_begin version=1 stack=urma mode=%s role=%s group=rc_rtp connections=%u"
+                   " tp_aware=%u segment_bytes=%u shared_receive=1 threads=1\n",
+                   control->protocol == CONTROL_UB ? "ub" : "tcp",
+                   control->server ? "server" : "client", count, ep->tp_aware, ep->segment_bytes);
+            print_stats(ep, stats, count, exchange_ns, exchanged, ready_ns, ready);
+            if (exchanged) {
+                printf("stage_batch_ns exchange_ids %" PRIu64 "\n", exchange_ns);
+            }
+            if (ready) {
+                printf("stage_batch_ns batch_ready %" PRIu64 "\n", ready_ns);
+            }
+            for (enum batch_stage stage = EXCHANGE_SEGMENTS; stage < BATCH_STAGE_COUNT; ++stage) {
+                if (timing.attempted[stage]) {
+                    printf("stage_batch_ns %s %" PRIu64 "\n", batch_name[stage], timing.duration[stage]);
+                }
+            }
+            if (ep->tp_aware) {
+                for (uint32_t i = 0; i < count; ++i) {
+                    printf("tp_binding connection=%u local_handle=%" PRIu64 " peer_handle=%" PRIu64
+                           " tx_psn=%u rx_psn=%u\n", i + 1, connections[i].active.tp_handle,
+                           connections[i].active.peer_tp_handle, connections[i].active.tp_attr.tx_psn,
+                           connections[i].active.tp_attr.rx_psn);
+                }
+            }
+            if (ready) {
+                uint64_t *setup = samples + (size_t)STEP_COUNT * count;
+                for (uint32_t i = 0; i < count; ++i) {
+                    for (enum step step = CREATE_JETTY; step <= BIND_JETTY; ++step) {
+                        if (step_enabled(ep, step)) {
+                            setup[i] += stats[step].samples[i];
+                        }
+                    }
+                }
+                print_samples("local_setup", setup, count);
+            }
+            for (enum step step = CREATE_JETTY; step < STEP_COUNT; ++step) {
+                print_samples(step_name[step], stats[step].samples, stats[step].succeeded);
+            }
+            printf("timing_end status=%s\n", ok ? "ok" : "failed");
         }
     }
 
+    free(samples);
     free(remote);
     free(local);
     free(connections);

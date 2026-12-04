@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import re
+import selectors
 import shlex
 import signal
 import subprocess
@@ -46,7 +47,7 @@ def object_fields(value, name, allowed):
 
 def read_config(path):
     raw = object_fields(json.loads(path.read_text(encoding="utf-8-sig")), "config",
-                        "server client mgmt_proto base_port base_jetty_id startup_timeout_s process_timeout_s cmtime_timeout_ms verify scenarios")
+                        "server client mgmt_proto base_port base_jetty_id startup_timeout_s process_timeout_s cmtime_timeout_ms verify live_metrics tp_aware segment_bytes scenarios")
     protocol = raw.get("mgmt_proto", "tcp")
     if protocol not in ("tcp", "ub"):
         raise ValueError("mgmt_proto must be tcp or ub")
@@ -80,11 +81,13 @@ def read_config(path):
         ("startup_timeout_s", 15, 1, 3600),
         ("process_timeout_s", 120, 1, 86400),
         ("cmtime_timeout_ms", 30000, 1, 3600000),
+        ("segment_bytes", 0, 0, 2**32 - 1),
     ):
         cfg[name] = integer(raw.get(name, default), name, low, high)
-    cfg["verify"] = raw.get("verify", False)
-    if type(cfg["verify"]) is not bool:
-        raise ValueError("verify must be true or false")
+    for flag in ("verify", "live_metrics", "tp_aware"):
+        cfg[flag] = raw.get(flag, False)
+        if type(cfg[flag]) is not bool:
+            raise ValueError(f"{flag} must be true or false")
     if cfg["startup_timeout_s"] * 1000 >= cfg["cmtime_timeout_ms"]:
         raise ValueError("startup_timeout_s must be shorter than the cmtime accept timeout")
     if cfg["process_timeout_s"] * 1000 <= cfg["cmtime_timeout_ms"]:
@@ -147,7 +150,8 @@ def schedule(cfg):
             yield {"round": sequence, "scenario": scenario["name"], "connections": count,
                    "process_pairs": pairs, "repeat": repeat, "first_port": port,
                    "mgmt_proto": cfg["mgmt_proto"], "first_jetty_id": jetty_id,
-                   "verify": cfg["verify"]}
+                   "tp_aware": cfg["tp_aware"], "segment_bytes": cfg["segment_bytes"],
+                   "verify": cfg["verify"], "live_metrics": cfg["live_metrics"]}
             port += pairs
             jetty_id += pairs
 
@@ -182,6 +186,12 @@ def test_command(cfg, role, job, index):
         argv += ["--client", cfg["server"]["address"]]
     if cfg["verify"]:
         argv.append("--verify")
+    if cfg["live_metrics"]:
+        argv.append("--live-metrics")
+    if cfg["tp_aware"]:
+        argv.append("--tp-aware")
+    if cfg["segment_bytes"]:
+        argv += ["--segment-bytes", str(cfg["segment_bytes"])]
     return host_command(host, argv)
 
 
@@ -202,11 +212,72 @@ def listening_ports(host, ports, timeout):
     return found
 
 
-def launch(command, logfile, processes, role, index):
-    with logfile.open("wb") as stream:
-        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stream,
+def launch(command, logfile, processes, role, index, output):
+    stream = logfile.open("wb")
+    try:
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, start_new_session=True)
         processes[(role, index)] = process
+        os.set_blocking(process.stdout.fileno(), False)
+        output.register(process.stdout, selectors.EVENT_READ, (f"{role}-{index+1:03d}", stream, bytearray()))
+    except BaseException:
+        stream.close()
+        if (role, index) in processes:
+            processes[(role, index)].stdout.close()
+        raise
+
+
+def print_output(label, line):
+    if line.startswith(b"stage_samples_ns "):
+        return
+    text = line.rstrip(b"\r").decode("utf-8", errors="replace")
+    print(f"[{label}] {text}", flush=True)
+
+
+def close_output(output, key):
+    output.unregister(key.fileobj)
+    key.fileobj.close()
+    _, stream, _ = key.data
+    stream.close()
+
+
+def forward_output(output, timeout=0):
+    for key, _ in output.select(timeout):
+        label, stream, pending = key.data
+        try:
+            block = os.read(key.fd, 65536)
+            if not block:
+                if pending:
+                    print_output(label, pending)
+                close_output(output, key)
+                continue
+
+            # Save the original bytes. Add role prefixes only to the console.
+            stream.write(block)
+            stream.flush()
+            pending.extend(block)
+            *lines, tail = pending.split(b"\n")
+            pending[:] = tail
+            for line in lines:
+                print_output(label, line)
+        except OSError:
+            if key.fd in output.get_map():
+                close_output(output, key)
+            raise
+
+
+def finish_output(output):
+    deadline = time.monotonic() + 2
+    try:
+        while output.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("Timed out draining process output")
+            forward_output(output, remaining)
+    finally:
+        for key in list(output.get_map().values()):
+            close_output(output, key)
+        output.close()
 
 
 def stop_processes(processes):
@@ -233,6 +304,7 @@ def run_round(cfg, job, directory):
     folder.mkdir()
     ports = set(range(job["first_port"], job["first_port"] + job["process_pairs"]))
     procs = {}
+    output = selectors.DefaultSelector()
     error = None
     try:
         if cfg["mgmt_proto"] == "tcp":
@@ -241,9 +313,10 @@ def run_round(cfg, job, directory):
         started = time.monotonic()
         for idx in range(job["process_pairs"]):
             launch(test_command(cfg, "server", job, idx), folder / f"server-{idx+1:03d}.log",
-                   procs, "server", idx)
+                   procs, "server", idx, output)
         deadline = started + cfg["startup_timeout_s"]
         while True:
+            forward_output(output)
             if any(proc.poll() is not None for proc in procs.values()):
                 raise RuntimeError("A server exited before all listeners were ready")
             remaining = deadline - time.monotonic()
@@ -251,21 +324,30 @@ def run_round(cfg, job, directory):
                 raise RuntimeError("Timed out waiting for server listeners")
             if server_ready(cfg, job, folder, ports, remaining):
                 break
-            time.sleep(min(0.10, remaining))
+            forward_output(output, min(0.10, remaining))
 
         for idx in range(job["process_pairs"]):
             launch(test_command(cfg, "client", job, idx), folder / f"client-{idx+1:03d}.log",
-                   procs, "client", idx)
+                   procs, "client", idx, output)
         deadline = time.monotonic() + cfg["process_timeout_s"] + 5
-        for process in procs.values():
-            process.wait(timeout=max(0, deadline - time.monotonic()))
+        while output.get_map() or any(proc.poll() is None for proc in procs.values()):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("Timed out waiting for benchmark processes")
+            forward_output(output, min(0.10, remaining))
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
         error = str(exc)
     except KeyboardInterrupt:
         error = "Interrupted"
         raise
     finally:
-        stop_processes(procs)
+        try:
+            stop_processes(procs)
+        finally:
+            try:
+                finish_output(output)
+            except (OSError, RuntimeError) as exc:
+                error = f"{error}; {exc}" if error else str(exc)
         records = []
         for idx in range(job["process_pairs"]):
             for role in ("server", "client"):

@@ -16,11 +16,39 @@ ROLES = ("server", "client")
 SETUP = ("create_jetty", "import_jetty", "bind_jetty")
 TEARDOWN = ("unbind_jetty", "unimport_jetty", "delete_jetty")
 PHASES = SETUP + TEARDOWN
+SEGMENT_SETUP = ("alloc_seg_buffer", "init_seg_buffer", "alloc_token_id", "register_seg", "import_seg")
+SEGMENT_TEARDOWN = ("unimport_seg", "unregister_seg", "free_token_id", "free_seg_buffer")
+OPTIONAL_PHASES = (*SEGMENT_SETUP, *SEGMENT_TEARDOWN, "get_tp")
+LOCAL_SETUP = "local_setup"
+SAMPLE_PHASES = (*PHASES, *OPTIONAL_PHASES, LOCAL_SETUP)
+MEMORY_SCOPES = ("ub_control", "verify")
+MEMORY_PHASES = ("buffer_alloc", "buffer_init", "segment_register", "segment_unregister", "buffer_free")
 COUNTS = ("ok", "failed", "skipped")
 TIMES = ("min_us", "avg_us", "max_us", "sum_us", "total_us")
+PERCENTILES = ("percentile_samples", "p50_us", "p99_us", "p99_tail_samples")
 SCALARS = {"endpoint_setup_us": "endpoint_setup_us", "exchange_ids_us": "exchange_ids_us",
            "batch_ready_us": "batch_ready_us", "connections/s": "connections_per_s"}
-AXES = ("mgmt_proto", "scenario", "connections", "process_pairs")
+AXES = ("mgmt_proto", "scenario", "connections", "process_pairs", "tp_aware", "segment_bytes")
+BATCH_PHASES = ("exchange_segments", "exchange_tps", "sync_create", "sync_register_seg",
+                "sync_import_seg", "sync_get_tp", "sync_import_jetty", "sync_bind_jetty")
+TRACE_BATCH_PHASES = ("exchange_ids", "batch_ready")
+
+
+def phase_names(result):
+    setup = (*SETUP, *SEGMENT_SETUP) if result["segment_bytes"] else SETUP
+    teardown = (*TEARDOWN, *SEGMENT_TEARDOWN) if result["segment_bytes"] else TEARDOWN
+    if result["tp_aware"]:
+        setup = (*setup, "get_tp")
+    return setup, teardown
+
+
+def distribution(samples, scale=1):
+    values = sorted(samples)
+    count = len(values)
+    if not count:
+        return {"percentile_samples": 0}
+    return {"percentile_samples": count, "p50_us": values[(count + 1) // 2 - 1] / scale,
+            "p99_us": values[count - count // 100 - 1] / scale, "p99_tail_samples": count // 100}
 
 
 def measurement(token):
@@ -33,14 +61,17 @@ def measurement(token):
 
 
 def parse_output(text):
-    result = {"phases": {}, "verified": False, "connections": None, "errors": []}
+    result = {"phases": {}, "samples": {}, "memory": {}, "has_sample_stats": False, "verified": False,
+              "connections": None, "errors": [], "tp_aware": False, "segment_bytes": 0, "batches": {},
+              "detailed": False}
+    config_seen = False
     for line in text.splitlines():
         fields = line.split()
         if not fields:
             continue
         key = fields[0]
         try:
-            if key in PHASES and fields[1:3] != ["failed", "at"]:
+            if key in (*PHASES, *OPTIONAL_PHASES) and fields[1:3] != ["failed", "at"]:
                 if len(fields) != 9 or key in result["phases"]:
                     raise ValueError(f"Malformed or duplicate {key} row")
                 counts = [int(field) for field in fields[1:4]]
@@ -48,6 +79,42 @@ def parse_output(text):
                     raise ValueError(f"Invalid counts in {key} row")
                 times = [measurement(field) for field in fields[4:]]
                 result["phases"][key] = dict(zip(COUNTS + TIMES, counts + times))
+            elif key == "stage_samples_ns":
+                if len(fields) < 3 or fields[1] not in SAMPLE_PHASES:
+                    raise ValueError("Malformed stage_samples_ns row")
+                samples = [int(value) for value in fields[2:]]
+                if any(value < 0 for value in samples):
+                    raise ValueError("Negative stage sample")
+                result["samples"].setdefault(fields[1], []).extend(samples)
+            elif key == "stage_percentiles":
+                result["has_sample_stats"] = True
+            elif key == "benchmark_config":
+                if config_seen or len(fields) != 3:
+                    raise ValueError("Malformed or duplicate benchmark_config")
+                settings = dict(field.split("=", 1) for field in fields[1:])
+                aware, size = int(settings["tp_aware"]), int(settings["segment_bytes"])
+                if aware not in (0, 1) or not 0 <= size <= 2**32 - 1:
+                    raise ValueError("Invalid benchmark_config")
+                result["tp_aware"], result["segment_bytes"] = bool(aware), size
+                result["detailed"] = True
+                config_seen = True
+            elif key == "stage_batch_ns":
+                if (len(fields) != 3 or fields[1] not in (*BATCH_PHASES, *TRACE_BATCH_PHASES) or
+                        fields[1] in result["batches"]):
+                    raise ValueError("Malformed or duplicate stage_batch_ns")
+                duration = int(fields[2])
+                if duration < 0:
+                    raise ValueError("Negative batch duration")
+                result["batches"][fields[1]] = duration
+            elif key == "memory_sample_ns":
+                if len(fields) != 6 or fields[1] not in MEMORY_SCOPES or fields[2] not in MEMORY_PHASES:
+                    raise ValueError("Malformed memory_sample_ns row")
+                scope, phase, size, status, duration = fields[1:]
+                size, duration = int(size), int(duration)
+                memory_key = (scope, phase)
+                if size <= 0 or duration < 0 or status not in ("ok", "failed") or memory_key in result["memory"]:
+                    raise ValueError("Invalid or duplicate memory sample")
+                result["memory"][memory_key] = {"bytes": size, "status": status, "duration_ns": duration}
             elif key in SCALARS:
                 name = SCALARS[key]
                 if len(fields) != 2 or name in result:
@@ -59,21 +126,57 @@ def parse_output(text):
                 if result["connections"] is not None:
                     raise ValueError("Duplicate Measuring row")
                 result["connections"] = int(match[1])
-        except ValueError as exc:
+        except (ValueError, KeyError) as exc:
             result["errors"].append(str(exc))
     return result
 
 
-def validate(result, count, verify):
+def validate(result, count, verify, mgmt_proto=None):
     errors = result["errors"].copy()
     if result["connections"] != count:
         errors.append("Measuring connection count is missing or mismatched")
-    for phase in PHASES:
+    setup, teardown = phase_names(result)
+    required = (*setup, *teardown)
+    if set(result["phases"]) - set(required):
+        errors.append("Stage rows do not match TP/segment settings")
+    if result["detailed"]:
+        batch = {"sync_create", "sync_import_jetty", "sync_bind_jetty"}
+        if result["tp_aware"]:
+            batch |= {"sync_get_tp", "exchange_tps"}
+        if result["segment_bytes"]:
+            batch |= {"sync_register_seg", "sync_import_seg", "exchange_segments"}
+        if set(result["batches"]) - set(TRACE_BATCH_PHASES) != batch:
+            errors.append("Batch timings do not match TP/segment settings")
+        if not result["samples"]:
+            errors.append("Detailed measurement is missing raw samples")
+    for phase in required:
         stage = result["phases"].get(phase)
         if stage is None or (stage["ok"], stage["failed"], stage["skipped"]) != (count, 0, 0):
             errors.append(f"Incomplete counts for {phase}")
         elif any(stage[key] is None for key in TIMES):
             errors.append(f"Incomplete timing for {phase}")
+    if result["has_sample_stats"] or result["samples"]:
+        for phase in (*required, LOCAL_SETUP):
+            if len(result["samples"].get(phase, ())) != count:
+                errors.append(f"Incomplete sample series for {phase}")
+        if not errors:
+            for phase, stage in result["phases"].items():
+                raw = result["samples"][phase]
+                if not math.isclose(sum(raw) / 1000, stage["sum_us"], abs_tol=0.0005):
+                    errors.append(f"Sample sum does not match {phase} timing")
+            local = result["samples"][LOCAL_SETUP]
+            setup_samples = [result["samples"][phase] for phase in setup]
+            if any(total != sum(stages) for total, stages in zip(local, zip(*setup_samples))):
+                errors.append("Local setup sample does not match its phase samples")
+        required_scopes = {"verify"} if verify else set()
+        if mgmt_proto == "ub":
+            required_scopes.add("ub_control")
+        for scope in required_scopes:
+            sizes = {result["memory"].get((scope, phase), {}).get("bytes") for phase in MEMORY_PHASES}
+            if len(sizes) != 1 or None in sizes:
+                errors.append(f"Incomplete or inconsistent {scope} memory timings")
+    if any(sample["status"] != "ok" for sample in result["memory"].values()):
+        errors.append("A memory operation failed")
     for key in SCALARS.values():
         if result.get(key) is None:
             errors.append(f"Missing {key}")
@@ -113,7 +216,8 @@ def input_rounds(directory, source):
                     error = str(exc)
             processes.append({**process, "log": str(directory / log) if log else "",
                               "text": content, "error": error})
-        yield {**job, "mgmt_proto": job.get("mgmt_proto", "tcp"), "source": source, "processes": processes}
+        yield {**job, "mgmt_proto": job.get("mgmt_proto", "tcp"), "tp_aware": job.get("tp_aware", False),
+               "segment_bytes": job.get("segment_bytes", 0), "source": source, "processes": processes}
 
 
 def transcript_round(path, name):
@@ -128,10 +232,12 @@ def transcript_round(path, name):
     protocol = protocols.pop()
     processes = []
     counts = set()
+    configs = set()
     verify = False
     for i, (mark, role) in enumerate(zip(starts, roles)):
         block = text[mark.start():starts[i+1].start() if i+1 < len(starts) else len(text)]
         parsed = parse_output(block)
+        configs.add((parsed["tp_aware"], parsed["segment_bytes"]))
         counts.add(parsed["connections"])
         verify |= parsed["verified"]
         fields = mark[0].split()
@@ -141,8 +247,12 @@ def transcript_round(path, name):
                           "log": str(path), "text": block, "error": None})
     if len(counts) != 1 or None in counts or next(iter(counts)) <= 0:
         raise ValueError("Transcript connection count is missing or differs between roles")
+    if len(configs) != 1:
+        raise ValueError("Transcript peers must use the same TP and segment settings")
+    tp_aware, segment_bytes = configs.pop()
     return {"source": str(path), "round": 1, "scenario": name, "connections": counts.pop(),
             "mgmt_proto": protocol,
+            "tp_aware": tp_aware, "segment_bytes": segment_bytes,
             "process_pairs": 1, "repeat": 1, "verify": verify, "error": None,
             "transcript": True, "processes": processes}
 
@@ -154,7 +264,9 @@ def evaluate(job):
     errors = [job["error"]] if job["error"] else []
     for process in job["processes"]:
         result = parse_output(process["text"])
-        problems = validate(result, job["connections"], job["verify"])
+        problems = validate(result, job["connections"], job["verify"], job["mgmt_proto"])
+        if (result["tp_aware"], result["segment_bytes"]) != (job.get("tp_aware", False), job.get("segment_bytes", 0)):
+            problems.append("TP/segment settings differ from the scheduled configuration")
         key = process["role"], process["pair"]
         if key in seen or key not in expected:
             problems.append("Unexpected or duplicate process")
@@ -174,9 +286,11 @@ def summarize(jobs):
     process_rows = []
     stage_rows = []
     round_rows = []
+    memory_rows = []
     grouped = defaultdict(list)
     planned = defaultdict(int)
     for job in jobs:
+        job = {"tp_aware": False, "segment_bytes": 0, **job}
         evaluated, errors = evaluate(job)
         axes = tuple(job[key] for key in AXES)
         planned[axes] += 1
@@ -192,7 +306,17 @@ def summarize(jobs):
             process_rows.append({**record, **{key: result.get(key) for key in SCALARS.values()},
                                  "verified": result["verified"], "error": " | ".join(problems)})
             for phase, stage in result["phases"].items():
-                stage_rows.append({**record, "phase": phase, **stage})
+                raw = result["samples"].get(phase, ())
+                values = distribution(raw, 1000) if len(raw) == stage["ok"] else {}
+                stage_rows.append({**record, "phase": phase, **stage, **values})
+            local = result["samples"].get(LOCAL_SETUP)
+            if local:
+                stage_rows.append({**record, "phase": LOCAL_SETUP, "ok": len(local),
+                                   "failed": 0, "skipped": 0, "avg_us": statistics.fmean(local) / 1000,
+                                   "min_us": min(local) / 1000, "max_us": max(local) / 1000,
+                                   "sum_us": sum(local) / 1000, **distribution(local, 1000)})
+            for (scope, phase), sample in result["memory"].items():
+                memory_rows.append({**record, "scope": scope, "phase": phase, **sample})
             if valid:
                 ready[role].append(result)
         for role, samples in ready.items():
@@ -204,25 +328,42 @@ def summarize(jobs):
         processes = list(itertools.chain.from_iterable(repeats))
         info = {**ident, "role": role, "valid_rounds": len(repeats),
                 "scheduled_rounds": planned[tuple(axes)], "process_samples": len(processes)}
-        for phase in PHASES:
+        setup, teardown = phase_names(processes[0])
+        for phase in (*setup, *teardown):
             samples = [item["phases"][phase] for item in processes]
             ok = sum(stage["ok"] for stage in samples)
             duration = math.fsum(stage["sum_us"] for stage in samples)
+            raw = list(itertools.chain.from_iterable(item["samples"].get(phase, ()) for item in processes))
+            pct = distribution(raw, 1000) if len(raw) == ok else {"percentile_samples": len(raw)}
             summary.append({**info, "metric": phase, "connection_samples": ok,
                             "avg_us": duration / ok,
                             "min_us": min(stage["min_us"] for stage in samples),
                             "max_us": max(stage["max_us"] for stage in samples),
                             "sum_us": duration,
-                            "mean_process_total_us": statistics.fmean(stage["total_us"] for stage in samples)})
+                            "mean_process_total_us": statistics.fmean(stage["total_us"] for stage in samples),
+                            **pct})
+        local = list(itertools.chain.from_iterable(item["samples"].get(LOCAL_SETUP, ()) for item in processes))
+        expected = sum(item["connections"] for item in processes)
+        if local and len(local) == expected:
+            summary.append({**info, "metric": LOCAL_SETUP, "connection_samples": expected,
+                            "avg_us": statistics.fmean(local) / 1000, "min_us": min(local) / 1000,
+                            "max_us": max(local) / 1000, "sum_us": sum(local) / 1000,
+                            **distribution(local, 1000)})
         for metric in ("endpoint_setup_us", "exchange_ids_us", "batch_ready_us", "slowest_batch_ready_us"):
             if metric == "slowest_batch_ready_us":
                 samples = [max(item["batch_ready_us"] for item in batch) for batch in repeats]
             else:
                 samples = [item[metric] for item in processes]
             summary.append({**info, "metric": metric, "avg_us": statistics.fmean(samples),
-                            "min_us": min(samples), "max_us": max(samples)})
+                            "min_us": min(samples), "max_us": max(samples), **distribution(samples)})
+        for metric in BATCH_PHASES:
+            samples = [item["batches"][metric] for item in processes if metric in item["batches"]]
+            if len(samples) == len(processes):
+                summary.append({**info, "metric": metric, "avg_us": statistics.fmean(samples) / 1000,
+                                "min_us": min(samples) / 1000, "max_us": max(samples) / 1000,
+                                **distribution(samples, 1000)})
 
-    return round_rows, process_rows, stage_rows, summary
+    return round_rows, process_rows, stage_rows, summary, memory_rows
 
 
 def write_csv(path, rows, columns):
@@ -233,16 +374,31 @@ def write_csv(path, rows, columns):
 
 
 def write_tables(out, jobs):
-    rounds, processes, stages, summary = summarize(jobs)
+    rounds, processes, stages, summary, memory = summarize(jobs)
     ident = ("source", "round", *AXES, "repeat")
     process_keys = ident + ("role", "pair", "port", "jetty_id", "exit_code", "log", "valid_round")
     write_csv(out / "rounds.csv", rounds, ident + ("valid", "error"))
     write_csv(out / "processes.csv", processes, process_keys + tuple(SCALARS.values()) + ("verified", "error"))
-    write_csv(out / "stages.csv", stages, process_keys + ("phase",) + COUNTS + TIMES)
+    write_csv(out / "stages.csv", stages, process_keys + ("phase",) + COUNTS + TIMES + PERCENTILES)
     write_csv(out / "summary.csv", summary, (*AXES, "role", "valid_rounds", "scheduled_rounds",
               "process_samples", "metric", "connection_samples", "avg_us", "min_us", "max_us",
-              "sum_us", "mean_process_total_us"))
+              "sum_us", "mean_process_total_us", *PERCENTILES))
+    memory_keys = (*AXES, "role", "scope", "phase", "bytes")
+    memory_groups = defaultdict(list)
+    for row in memory:
+        if row["valid_round"] and row["status"] == "ok":
+            memory_groups[tuple(row[key] for key in memory_keys)].append(row["duration_ns"])
+    write_csv(out / "memory.csv", memory, process_keys + ("scope", "phase", "bytes", "status", "duration_ns"))
+    write_csv(out / "memory_summary.csv",
+              [{**dict(zip(memory_keys, group)), **distribution(samples, 1000)}
+               for group, samples in sorted(memory_groups.items())], memory_keys + PERCENTILES)
     return rounds, summary
+
+
+def format_phase(row, name=""):
+    if "p50_us" in row:
+        return f"{name}{row['p50_us']:.3f} / {row['p99_us']:.3f} µs (n={row['percentile_samples']})"
+    return f"{name}均值 {row['avg_us']:.3f} µs"
 
 
 def write_bottlenecks(path, rounds, summary):
@@ -252,20 +408,27 @@ def write_bottlenecks(path, rounds, summary):
     lines = [
         "# URMA 建连时延分析", "",
         f"完整成功轮次 {sum(row['valid'] for row in rounds)} / {len(rounds)}。",
-        "图表使用完整成功轮次。原始数据及异常原因见 stages.csv 和 rounds.csv。", "",
-        "| 管理通道 | 场景 | 每进程连接对 | 并发进程对 | 端 | 有效轮 | 最慢建连步骤 | 最慢拆连步骤 | 最慢进程就绪均值（ms） |",
-        "| --- | --- | ---: | ---: | --- | ---: | --- | --- | ---: |",
+        "统计使用完整成功轮次。阶段明细、内存样本和异常原因见 stages.csv、memory.csv 和 rounds.csv。", "",
+        "| 管理通道 | 场景 | 每进程连接对 | 并发进程对 | TP aware | segment 字节 | 端 | 有效轮 | 本地建联 p50 / p99 | 最慢建联步骤 | 最慢拆连步骤 | 最慢进程就绪 p50 / p99（ms） |",
+        "| --- | --- | ---: | ---: | --- | ---: | --- | ---: | --- | --- | --- | ---: |",
     ]
-    for (protocol, scenario, connections, pairs, role), metrics in sorted(grouped.items()):
-        setup = max((metrics[phase] for phase in SETUP), key=lambda row: row["avg_us"])
-        teardown = max((metrics[phase] for phase in TEARDOWN), key=lambda row: row["avg_us"])
+    for (protocol, scenario, connections, pairs, aware, segment_bytes, role), metrics in sorted(grouped.items()):
+        setup_names = [phase for phase in (*SETUP, *SEGMENT_SETUP, "get_tp") if phase in metrics]
+        teardown_names = [phase for phase in (*TEARDOWN, *SEGMENT_TEARDOWN) if phase in metrics]
+        stat = "p50_us" if all("p50_us" in metrics[phase] for phase in (*setup_names, *teardown_names)) else "avg_us"
+        setup = max((metrics[phase] for phase in setup_names), key=lambda row: row[stat])
+        teardown = max((metrics[phase] for phase in teardown_names), key=lambda row: row[stat])
         ready = metrics["slowest_batch_ready_us"]
         label = scenario.replace("|", "\\|").replace("\n", " ")
-        lines.append(f"| {protocol} | {label} | {connections} | {pairs} | {role} | {ready['valid_rounds']} | "
-                     f"{setup['metric']} {setup['avg_us']:.3f} µs | "
-                     f"{teardown['metric']} {teardown['avg_us']:.3f} µs | {ready['avg_us']/1000:.3f} |")
+        local = format_phase(metrics[LOCAL_SETUP]) if LOCAL_SETUP in metrics else "—"
+        lines.append(f"| {protocol} | {label} | {connections} | {pairs} | {aware} | {segment_bytes} | {role} | {ready['valid_rounds']} | "
+                     f"{local} | {format_phase(setup, setup['metric'] + ' ')} | "
+                     f"{format_phase(teardown, teardown['metric'] + ' ')} | "
+                     f"{ready['p50_us']/1000:.3f} / {ready['p99_us']/1000:.3f} (n={ready['percentile_samples']}) |")
     if grouped:
-        lines += ["", "阶段平均值按成功调用次数加权。每轮对同一端取各进程 batch_ready_us 的最大值，再对各轮求均值。"]
+        lines += ["", "按阶段 p50 排序。只有汇总日志时，阶段列显示带标签的均值。"
+                  "每轮对同一端取各进程 batch_ready_us 的最大值，再对这些轮次值取分位数。"
+                  "分位数采用最近秩法。n < 100 时 p99 等于样本最大值。"]
         axes = {(key[2], key[3]) for key in grouped}
         if len(axes) == 1:
             lines.append("现有测量只有一个并发配置，图中显示实测点。增加并发配置后可观察变化趋势。")

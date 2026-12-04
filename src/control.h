@@ -2,6 +2,8 @@
 #ifndef CMTIME_CONTROL_H
 #define CMTIME_CONTROL_H
 
+#include "memory_timing.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -20,6 +22,7 @@ struct control {
     uint32_t timeout_ms;
     enum control_protocol protocol;
     struct control_ub *ub;
+    struct memory_timing memory;
 };
 
 uint64_t now_ns(void);

@@ -6,6 +6,7 @@
 
 #include <errno.h>
 #include <getopt.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +25,9 @@ struct config {
     uint32_t timeout_ms;
     bool server;
     bool verify;
+    bool live_metrics;
+    bool tp_aware;
+    uint32_t segment_bytes;
 };
 
 static void usage(FILE *stream)
@@ -43,6 +47,9 @@ static void usage(FILE *stream)
         "  -t, --timeout-ms MS    Timeout for management setup, exchanges and\n"
         "                        verification polling (default 30000)\n"
         "  -v, --verify           Run one extra SEND/RECV check after timing\n"
+        "  -l, --live-metrics     Print results as measured stages finish\n"
+        "      --tp-aware         Exchange TP handles and use explicit import/bind\n"
+        "      --segment-bytes N  Register/import one N-byte segment per connection (default 0)\n"
         "  -h, --help             Show this help\n");
 }
 
@@ -63,7 +70,7 @@ static bool parse_number(const char *arg, uint32_t min, uint32_t max, uint32_t *
 
 static bool parse_args(int argc, char **argv, struct config *cfg)
 {
-    enum { OPT_MGMT_PROTO = 256, OPT_MGMT_ADDR };
+    enum { OPT_MGMT_PROTO = 256, OPT_MGMT_ADDR, OPT_TP_AWARE, OPT_SEGMENT_BYTES };
     static const struct option options[] = {
         {"server", no_argument, NULL, 's'},
         {"client", required_argument, NULL, 'C'},
@@ -79,13 +86,17 @@ static bool parse_args(int argc, char **argv, struct config *cfg)
         {"connections", required_argument, NULL, 'c'},
         {"timeout-ms", required_argument, NULL, 't'},
         {"verify", no_argument, NULL, 'v'},
+        {"live-metrics", no_argument, NULL, 'l'},
+        {"tp-aware", no_argument, NULL, OPT_TP_AWARE},
+        {"tp_aware", no_argument, NULL, OPT_TP_AWARE},
+        {"segment-bytes", required_argument, NULL, OPT_SEGMENT_BYTES},
         {"help", no_argument, NULL, 'h'},
         {NULL, 0, NULL, 0}
     };
 
     int option;
     bool port_set = false;
-    while ((option = getopt_long(argc, argv, "sC:d:e:b:p:P:c:t:vh", options, NULL)) != -1) {
+    while ((option = getopt_long(argc, argv, "sC:d:e:b:p:P:c:t:vlh", options, NULL)) != -1) {
         uint32_t port;
         switch (option) {
         case 's': cfg->server = true; break;
@@ -93,6 +104,13 @@ static bool parse_args(int argc, char **argv, struct config *cfg)
         case 'd': cfg->device = optarg; break;
         case 'b': cfg->bind_host = optarg; break;
         case 'v': cfg->verify = true; break;
+        case 'l': cfg->live_metrics = true; break;
+        case OPT_TP_AWARE: cfg->tp_aware = true; break;
+        case OPT_SEGMENT_BYTES:
+            if (!parse_number(optarg, 0, UINT32_MAX, &cfg->segment_bytes)) {
+                return false;
+            }
+            break;
         case OPT_MGMT_PROTO:
             if (strcmp(optarg, "tcp") == 0) {
                 cfg->protocol = CONTROL_TCP;
@@ -154,8 +172,8 @@ static bool parse_args(int argc, char **argv, struct config *cfg)
 
 static bool hello(struct control *control, const struct config *cfg)
 {
-    /* Fixed wire version for RC + RTP and the no-token verification policy. */
-    uint32_t local[] = {htonl(0x55434d54), htonl(1), htonl(cfg->count), htonl(cfg->verify)};
+    /* Check version before exchanging the extended settings. */
+    uint32_t local[] = {htonl(0x55434d54), htonl(2), htonl(cfg->count), htonl(cfg->verify)};
     uint32_t remote[4];
     if (control_exchange(control, local, remote, sizeof(local)) != 0) {
         return false;
@@ -164,7 +182,34 @@ static bool hello(struct control *control, const struct config *cfg)
         fprintf(stderr, "Peer must use the same protocol version, connection count and --verify setting\n");
         return false;
     }
+    uint32_t settings[] = {htonl(cfg->tp_aware), htonl(cfg->segment_bytes)}, peer[2];
+    if (control_exchange(control, settings, peer, sizeof(settings)) != 0) {
+        return false;
+    }
+    if (memcmp(settings, peer, sizeof(settings)) != 0) {
+        fprintf(stderr, "Peer must use the same --tp-aware and --segment-bytes settings\n");
+        return false;
+    }
+    printf("benchmark_config tp_aware=%u segment_bytes=%u\n", cfg->tp_aware, cfg->segment_bytes);
     return true;
+}
+
+static void print_memory_samples(const char *scope, const struct memory_timing *timing)
+{
+    static const char *const names[] = {
+        [BUFFER_ALLOC] = "buffer_alloc",
+        [BUFFER_INIT] = "buffer_init",
+        [SEGMENT_REGISTER] = "segment_register",
+        [SEGMENT_UNREGISTER] = "segment_unregister",
+        [BUFFER_FREE] = "buffer_free"
+    };
+    for (enum memory_stage stage = BUFFER_ALLOC; stage < MEMORY_STAGE_COUNT; ++stage) {
+        const struct memory_sample *sample = &timing->stages[stage];
+        if (sample->attempted) {
+            printf("memory_sample_ns %s %s %zu %s %" PRIu64 "\n", scope, names[stage],
+                   timing->bytes, sample->ok ? "ok" : "failed", sample->duration_ns);
+        }
+    }
 }
 
 int main(int argc, char **argv)
@@ -191,16 +236,13 @@ int main(int argc, char **argv)
         printf("%s TCP control %s port %s\n", cfg.server ? "Listening on" : "Connecting to", host, cfg.port);
         opened = control_open(&control, host, cfg.port);
     }
-    if (opened != 0) {
+    if (opened != 0 || !hello(&control, &cfg)) {
         control_close(&control);
-        return EXIT_FAILURE;
-    }
-    if (!hello(&control, &cfg)) {
-        control_close(&control);
+        print_memory_samples("ub_control", &control.memory);
         return EXIT_FAILURE;
     }
 
-    struct endpoint ep = {0};
+    struct endpoint ep = {.tp_aware = cfg.tp_aware, .segment_bytes = cfg.segment_bytes};
     uint64_t started = now_ns();
     bool ok = endpoint_open(&ep, cfg.device, cfg.eid_index, cfg.count);
     if (ok) {
@@ -209,14 +251,15 @@ int main(int argc, char **argv)
     ok = control_phase(&control, STAGE_ENDPOINT, ok);
     if (ok) {
         printf("Warming up one connection\n");
-        ok = run_round(&control, &ep, 1, false, false);
+        ok = run_round(&control, &ep, 1, ROUND_WARMUP);
     }
     if (ok) {
         printf("Measuring %u connections\n", cfg.count);
-        ok = run_round(&control, &ep, cfg.count, true, false);
+        enum round_mode mode = cfg.live_metrics ? ROUND_MEASURE_LIVE : ROUND_MEASURE;
+        ok = run_round(&control, &ep, cfg.count, mode);
     }
     if (ok && cfg.verify) {
-        ok = run_round(&control, &ep, 1, false, true);
+        ok = run_round(&control, &ep, 1, ROUND_VERIFY);
         if (ok) {
             printf("URMA SEND/RECV verification passed\n");
         }
@@ -225,5 +268,7 @@ int main(int argc, char **argv)
     bool closed = endpoint_close(&ep);
     ok = control_phase(&control, STAGE_SHUTDOWN, ok && closed);
     ok = control_close(&control) && ok;
+    print_memory_samples("verify", &ep.memory);
+    print_memory_samples("ub_control", &control.memory);
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

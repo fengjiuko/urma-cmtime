@@ -137,7 +137,8 @@ static bool import_peer(struct control_ub *ub, const urma_jetty_id_t *id)
     return true;
 }
 
-static bool create_resources(struct control_ub *ub, char *device_name, uint32_t eid_index,
+static bool create_resources(struct control_ub *ub, struct memory_timing *memory,
+                             char *device_name, uint32_t eid_index,
                              const char *local_eid,
                              uint32_t local_jetty_id)
 {
@@ -260,20 +261,31 @@ static bool create_resources(struct control_ub *ub, char *device_name, uint32_t 
     size_t alignment = page_size > MESSAGE_SIZE ? (size_t)page_size : MESSAGE_SIZE;
     size_t size = BUFFER_SLOTS * MESSAGE_SIZE;
     size = (size + alignment - 1) / alignment * alignment;
-    if (posix_memalign((void **)&ub->buffer, alignment, size) != 0) {
+    memory->bytes = size;
+    void *buffer = NULL;
+    uint64_t start = now_ns();
+    int alloc_status = posix_memalign(&buffer, alignment, size);
+    record_memory_sample(memory, BUFFER_ALLOC, now_ns() - start, alloc_status == 0);
+    if (alloc_status != 0) {
         fprintf(stderr, "Allocate UB control buffers failed\n");
         return false;
     }
+    ub->buffer = buffer;
+    start = now_ns();
     memset(ub->buffer, 0, size);
+    record_memory_sample(memory, BUFFER_INIT, now_ns() - start, true);
     urma_seg_cfg_t segment = {
         .va = (uintptr_t)ub->buffer,
         .len = size,
         .flag.bs.access = URMA_ACCESS_LOCAL_ONLY,
         .token_value.token = 0xABCDEF
     };
+    start = now_ns();
     ub->segment = urma_register_seg(ub->context, &segment);
+    int register_errno = errno;
+    record_memory_sample(memory, SEGMENT_REGISTER, now_ns() - start, ub->segment != NULL);
     if (ub->segment == NULL) {
-        fprintf(stderr, "Register UB control buffers failed (errno %d)\n", errno);
+        fprintf(stderr, "Register UB control buffers failed (errno %d)\n", register_errno);
         return false;
     }
     return true;
@@ -285,7 +297,7 @@ int control_ub_open(struct control *control, char *device, uint32_t eid_index, c
     control->ub = calloc(1, sizeof(*control->ub));
     struct control_ub *ub = control->ub;
     if (ub == NULL ||
-        !create_resources(ub, device, eid_index, local_eid, control->server ? jetty_id : 0)) {
+        !create_resources(ub, &control->memory, device, eid_index, local_eid, control->server ? jetty_id : 0)) {
         return -1;
     }
     if (control->server && !post_receive(ub, HANDSHAKE_SLOT, 1)) {
@@ -393,13 +405,23 @@ bool control_ub_close(struct control *control)
         ub->jfr = NULL;
     }
     if (ub->segment != NULL) {
-        if (!urma_ok(urma_unregister_seg(ub->segment), "unregister segment")) {
+        uint64_t start = now_ns();
+        urma_status_t status = urma_unregister_seg(ub->segment);
+        int unregister_errno = errno;
+        record_memory_sample(&control->memory, SEGMENT_UNREGISTER, now_ns() - start,
+                             status == URMA_SUCCESS);
+        errno = unregister_errno;
+        if (!urma_ok(status, "unregister segment")) {
             return false;
         }
         ub->segment = NULL;
     }
-    free(ub->buffer);
-    ub->buffer = NULL;
+    if (ub->buffer != NULL) {
+        uint64_t start = now_ns();
+        free(ub->buffer);
+        record_memory_sample(&control->memory, BUFFER_FREE, now_ns() - start, true);
+        ub->buffer = NULL;
+    }
     if (ub->recv_jfc != NULL) {
         if (!urma_ok(urma_delete_jfc(ub->recv_jfc), "delete receive JFC")) {
             return false;

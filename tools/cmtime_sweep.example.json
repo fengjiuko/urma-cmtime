@@ -16,6 +16,7 @@
   "cmtime_timeout_ms": 30000,
   "process_timeout_s": 120,
   "verify": true,
+  "live_metrics": false,
   "scenarios": [
     {"name": "idle", "connections": [16, 64, 100, 256], "process_pairs": [1, 2, 4], "repeats": 3},
     {"name": "write-load", "connections": [16, 64, 100, 256], "process_pairs": [1, 2, 4], "repeats": 3}

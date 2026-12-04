@@ -2,6 +2,8 @@
 #ifndef CMTIME_ENDPOINT_H
 #define CMTIME_ENDPOINT_H
 
+#include "memory_timing.h"
+
 #include <urma_api.h>
 
 struct endpoint {
@@ -13,6 +15,9 @@ struct endpoint {
     urma_token_t token;
     urma_target_seg_t *verify_segment;
     void *verify_buffer;
+    struct memory_timing memory;
+    bool tp_aware;
+    uint32_t segment_bytes;
 };
 
 bool endpoint_open(struct endpoint *ep, char *device, uint32_t eid_index, uint32_t count);

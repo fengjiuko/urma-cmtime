@@ -12,20 +12,23 @@ from matplotlib.ticker import ScalarFormatter
 COLORS = {
     "create_jetty": "#0072B2", "import_jetty": "#009E73", "bind_jetty": "#D55E00",
     "unbind_jetty": "#CC79A7", "unimport_jetty": "#56B4E9", "delete_jetty": "#895200",
+    "local_setup": "#584771",
     "slowest_batch_ready_us": "#404552",
 }
 PANELS = (
-    ("Setup / per connection", "Mean latency (µs)", ("create_jetty", "import_jetty", "bind_jetty")),
-    ("Teardown / per connection", "Mean latency (µs)", ("unbind_jetty", "unimport_jetty", "delete_jetty")),
-    ("Batch ready / slowest process", "Mean elapsed (ms)", ("slowest_batch_ready_us",)),
+    ("Setup / per connection", "latency (µs)", ("create_jetty", "import_jetty", "bind_jetty", "local_setup")),
+    ("Teardown / per connection", "latency (µs)", ("unbind_jetty", "unimport_jetty", "delete_jetty")),
+    ("Batch ready / slowest process", "elapsed (ms)", ("slowest_batch_ready_us",)),
 )
 STYLE = (("-", "o"), ("--", "s"), ("-.", "^"), (":", "D"), ("-", "x"), ("--", "v"))
 
 
-def draw(path, rows, horizontal, fixed, value, xvalues):
-    scenarios = sorted({(r["mgmt_proto"], r["scenario"]) for r in rows})
-    samples = {((r["mgmt_proto"], r["scenario"]), r["role"], r["metric"], r[horizontal]): r["avg_us"]
-               for r in rows}
+def draw(path, rows, horizontal, fixed, value, xvalues, stat):
+    scenario_keys = ("mgmt_proto", "scenario", "tp_aware", "segment_bytes")
+    scenarios = sorted({tuple(r[key] for key in scenario_keys) for r in rows})
+    samples = {(tuple(r[key] for key in scenario_keys), r["role"], r["metric"], r[horizontal]): r[stat]
+               for r in rows if stat in r}
+    statistic = {"avg_us": "Mean", "p50_us": "p50", "p99_us": "p99"}[stat]
     fig, axes = plt.subplots(3, 2, sharex=True, sharey="row", figsize=(11.6, 8))
     xlabel = {"connections": "Jetty pairs per process", "process_pairs": "Concurrent process pairs"}
 
@@ -40,6 +43,8 @@ def draw(path, rows, horizontal, fixed, value, xvalues):
                 for metric in metrics:
                     scale = 1000 if row == 2 else 1
                     ys = [samples.get((scenario, role, metric, x), math.nan) / scale for x in xvalues]
+                    if all(math.isnan(y) for y in ys):
+                        continue
                     ax.plot(xvalues, ys, marker=marker, linestyle=style, color=COLORS[metric],
                             linewidth=1.6, markersize=5, markerfacecolor="white")
                     if len(xvalues) == 1 and len(scenarios) == 1 and math.isfinite(ys[0]):
@@ -49,7 +54,7 @@ def draw(path, rows, horizontal, fixed, value, xvalues):
             ax.grid(axis="y", alpha=0.21)
             ax.spines[["top", "right"]].set_visible(False)
             if column == 0:
-                ax.set_ylabel(ylabel)
+                ax.set_ylabel(f"{statistic} {ylabel}")
             if row == 2:
                 ax.set_ylim(bottom=0)
                 ax.ticklabel_format(axis="y", style="plain", useOffset=False)
@@ -63,14 +68,16 @@ def draw(path, rows, horizontal, fixed, value, xvalues):
                 if len(xvalues) == 1:
                     ax.set_xlim(xvalues[0] * 0.9, xvalues[0] * 1.1)
 
+    visible = {key[2] for key in samples}
     phase_legend = [Line2D([], [], color=COLORS[metric], label=metric.removesuffix("_jetty"))
-                    for metric in list(COLORS)[:6]]
+                    for metric in COLORS if metric in visible and metric != "slowest_batch_ready_us"]
     scenario_legend = [Line2D([], [], color="#404552", ls=STYLE[i % len(STYLE)][0],
-                              marker=STYLE[i % len(STYLE)][1], label=f"{name[1]} ({name[0]})")
+                              marker=STYLE[i % len(STYLE)][1],
+                              label=f"{name[1]} ({name[0]}, tp_aware={name[2]}, seg={name[3]})")
                        for i, name in enumerate(scenarios)]
     fig.suptitle(f"URMA connection latency · {xlabel[fixed]} = {value}", y=0.98, fontsize=15)
     fig.legend(handles=phase_legend, loc="upper center", bbox_to_anchor=(0.5, 0.933),
-               ncol=6, frameon=False, fontsize=9)
+               ncol=max(1, len(phase_legend)), frameon=False, fontsize=9)
     fig.legend(handles=scenario_legend, loc="upper center", bbox_to_anchor=(0.5, 0.898),
                ncol=min(4, len(scenario_legend)), frameon=False, fontsize=9)
     fig.subplots_adjust(left=0.085, right=0.97, top=0.85 - 0.035 * ((len(scenarios)-1)//4),
@@ -88,12 +95,21 @@ def write_plots(out, summary, rounds):
             rows = [row for row in summary if row[fixed] == value]
             xvalues = sorted({row[horizontal] for row in rounds if row[fixed] == value})
             if len(xvalues) > 1:
-                draw(directory / f"by_{horizontal}_{fixed}_{value}.png",
-                     rows, horizontal, fixed, value, xvalues)
+                draw_statistics(directory / f"by_{horizontal}_{fixed}_{value}",
+                                rows, horizontal, fixed, value, xvalues)
                 wrote = True
     if not wrote:
         for value in sorted({row["process_pairs"] for row in summary}):
             rows = [row for row in summary if row["process_pairs"] == value]
             xvalues = sorted({row["connections"] for row in rows})
-            draw(directory / f"points_process_pairs_{value}.png",
-                 rows, "connections", "process_pairs", value, xvalues)
+            draw_statistics(directory / f"points_process_pairs_{value}",
+                            rows, "connections", "process_pairs", value, xvalues)
+
+
+def draw_statistics(base, rows, horizontal, fixed, value, xvalues):
+    if not any(row["metric"] == "local_setup" for row in rows):
+        draw(base.with_suffix(".png"), rows, horizontal, fixed, value, xvalues, "avg_us")
+        return
+    for stat in ("p50", "p99"):
+        draw(base.with_name(f"{base.name}_{stat}.png"),
+             rows, horizontal, fixed, value, xvalues, f"{stat}_us")

@@ -17,23 +17,8 @@
   "cmtime_timeout_ms": 30000,
   "process_timeout_s": 120,
   "verify": true,
+  "live_metrics": false,
   "scenarios": [
-    {
-      "name": "idle",
-      "connections": [
-        1,
-        2,
-        4,
-        8,
-        16,
-        32,
-        64,
-        100
-      ],
-      "process_pairs": [
-        1
-      ],
-      "repeats": 5
-    }
+    {"name": "idle", "connections": [1, 2, 4, 8, 16, 32, 64, 100], "process_pairs": [1], "repeats": 5}
   ]
 }
