@@ -40,7 +40,7 @@ def required(name):
     return value
 
 
-def benchmark_args(mode, server, timeout_ms, verify):
+def benchmark_args(mode, server, timeout_ms, verify, segment_bytes):
     repo = Path(__file__).resolve().parent.parent
     mode_args = []
     if mode == "rdma-cm":
@@ -74,9 +74,6 @@ def benchmark_args(mode, server, timeout_ms, verify):
             mode_args.append("--verify")
         if number("TP_AWARE", 0, 0, 1):
             mode_args.append("--tp-aware")
-        segment_bytes = number("SEGMENT_BYTES", 0, 0, 4294967295)
-        if segment_bytes:
-            mode_args += ["--segment-bytes", str(segment_bytes)]
         if mode == "urma-ub":
             mode_args += ["--mgmt-proto", "ub"]
             if env("MGMT_ADDR"):
@@ -88,6 +85,8 @@ def benchmark_args(mode, server, timeout_ms, verify):
             mode_args += ["--mgmt-proto", "tcp"]
             mode_args += (["--server", "--bind", env("LISTEN_IP", "0.0.0.0")] if server
                           else ["--client", sync_host])
+    if segment_bytes:
+        mode_args += ["--segment-bytes", str(segment_bytes)]
     executable = env("BIN", binary)
     if not Path(executable).is_file() or not os.access(executable, os.X_OK):
         raise ValueError(f"set BIN to an executable file (checked {executable})")
@@ -229,7 +228,7 @@ def run_sweep(mode, role):
     cooldown = number("COOLDOWN_S", 60, 0, 3600)
     verify = bool(number("VERIFY", 0, 0, 1)) if mode.startswith("urma") else False
     tp_aware = number("TP_AWARE", 0, 0, 1) if mode.startswith("urma") else 0
-    segment_bytes = number("SEGMENT_BYTES", 0, 0, 4294967295) if mode.startswith("urma") else 0
+    segment_bytes = number("SEGMENT_BYTES", 0, 0, 4294967295) if mode != "rdma-cm" else 0
     default_ms = number("TIMEOUT_S", 120, 1, 3600) * 1000 if mode == "rdma-tcp" else 120000
     timeout_ms = number("TIMEOUT_MS", default_ms, 1, 3600000)
     timeout = number("RUN_TIMEOUT_S", (timeout_ms + 999) // 1000 + 120, 1, 7200)
@@ -248,7 +247,7 @@ def run_sweep(mode, role):
     if not ub and sync_mode == "tcp" and base_id + first <= sync_port < base_id + first + total:
         raise ValueError("SYNC_PORT overlaps the benchmark port range")
 
-    base_cmd, benchmark_host = benchmark_args(mode, server, timeout_ms, verify)
+    base_cmd, benchmark_host = benchmark_args(mode, server, timeout_ms, verify, segment_bytes)
     sync_host = env("SYNC_PEER_IP", benchmark_host)
     if sync_mode == "tcp" and not server and not sync_host:
         raise ValueError("set SYNC_PEER_IP to the server's management IP")

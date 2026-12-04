@@ -125,6 +125,12 @@ DEV=mlx5_0 IB_PORT=1 GID_IDX=3 SERVER_ADDR=90.96.13.115 \
 脚本自动传入 `-R` 使用共享接收队列，逐阶段执行 QP 创建、属性准备、状态转换和就绪确认。
 结果写入 OUTDIR 下的 `rdma-tcp-server.log` 和 `rdma-tcp-client.log`。
 
+比较带业务缓冲区的建联时，在两端设置与 URMA 相同的 `SEGMENT_BYTES` 后重跑本节。
+例如，`export SEGMENT_BYTES=4096` 为每个 QP 分配并清零一个 4 KiB 缓冲区、
+注册 MR，同步注册结果，再通过 TCP 交换远端地址、长度和 rkey。
+这些建立阶段计入 `batch_ready`，注销 MR 和释放缓冲区单列在拆除阶段。
+`SEGMENT_BYTES=0` 是默认的纯建联基线。RDMA TCP 和 RDMA CM 都可先用该基线比较。
+
 ## 6. RDMA CM 建联
 
 BIND_IF 填各端业务 RDMA 网卡对应的本地网络接口。也可改为
@@ -196,6 +202,8 @@ TP 模式、segment 大小、共享接收队列和线程数分组，输出 p50�
 - 总体就绪比较选 scope=batch、metric=batch_ready。
 - 本地操作比较选 scope=call，并按统一 metric 对照。
 - CM 的 cm_connect 为 inclusive 父窗口，RTR/RTS 和 establish 作为内部阶段展示。
-- 当前 RDMA 基线的 MR 注册标为 not_measured，相关分位数留空。
+- 对比带业务缓冲区的结果，选择相同的 `segment_bytes > 0`。RDMA TCP 的
+  `register_mr` 和 URMA 的 `register_seg` 统一为 `memory_register`，
+  描述符交换统一为 `memory_exchange`。RDMA CM 的 MR 注册仍标为 `not_measured`。
 
 起止边界及字段定义见 [统一输出说明](../tools/README.md)。

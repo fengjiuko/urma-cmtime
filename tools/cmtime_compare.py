@@ -28,6 +28,7 @@ METRICS = {
     "init_seg_buffer": ("memory", "buffer_init"),
     "alloc_token_id": ("memory", "token_alloc"),
     "register_seg": ("memory", "memory_register"),
+    "register_mr": ("memory", "memory_register"),
     "import_seg": ("memory", "memory_import"),
     "exchange_segments": ("peer_exchange", "memory_exchange"),
     "exchange_ids": ("peer_exchange", "endpoint_exchange"),
@@ -54,6 +55,7 @@ METRICS = {
     "unimport_jetty": ("teardown", "endpoint_unimport"),
     "unimport_seg": ("teardown", "memory_unimport"),
     "unregister_seg": ("teardown", "memory_unregister"),
+    "deregister_mr": ("teardown", "memory_unregister"),
     "free_token_id": ("teardown", "token_free"),
     "free_seg_buffer": ("teardown", "buffer_free"),
     "destroy_qp": ("teardown", "endpoint_destroy"),
@@ -106,18 +108,25 @@ def read_blocks(path):
                 raise ValueError(f"{path}:{line_number} has a failed or unmatched timing block")
             required = ("create_qp", "init_qp_attr", "init_qp", "rtr_qp_attr",
                         "rtr_qp", "rts_qp_attr", "rts_qp")
-            if current["config"]["stack"] == "urma":
-                setup, teardown = phase_names(current["config"])
+            required_batches = ("batch_ready",)
+            config = current["config"]
+            if config["stack"] == "urma":
+                setup, teardown = phase_names(config)
                 required = (*setup, *teardown, "local_setup")
-            if current["config"]["group"] in ("qp_conn", "rc_rtp"):
+            elif config["mode"] == "tcp" and config["segment_bytes"]:
+                required += ("alloc_seg_buffer", "init_seg_buffer", "register_mr",
+                             "deregister_mr", "free_seg_buffer")
+                required_batches += ("sync_register_seg", "exchange_segments")
+            if config["group"] in ("qp_conn", "rc_rtp"):
                 for name, samples in current["samples"].items():
-                    if len(samples) != current["config"]["connections"]:
+                    if len(samples) != config["connections"]:
                         raise ValueError(f"{path}:{line_number} has an incomplete {name} series")
                 for name in required:
-                    if len(current["samples"].get(name, ())) != current["config"]["connections"]:
+                    if len(current["samples"].get(name, ())) != config["connections"]:
                         raise ValueError(f"{path}:{line_number} has an incomplete {name} series")
-                if "batch_ready" not in current["batch"]:
-                    raise ValueError(f"{path}:{line_number} is missing batch_ready")
+                for name in required_batches:
+                    if name not in current["batch"]:
+                        raise ValueError(f"{path}:{line_number} is missing {name}")
             yield current
             current = None
         elif current is not None and fields[0] in ("stage_samples_ns", "stage_batch_ns"):
@@ -162,6 +171,8 @@ def describe(config, operation, scope):
 
 def absent_status(config, metric):
     if metric in ("memory_register", "memory_import"):
+        if config["stack"] == "rdma" and config["mode"] == "tcp":
+            return "disabled" if metric == "memory_register" and not config["segment_bytes"] else "not_applicable"
         return "disabled" if config["stack"] == "urma" else "not_measured"
     if metric == "endpoint_exchange" and config["mode"] == "cm":
         return "included_in_cm_connect"
