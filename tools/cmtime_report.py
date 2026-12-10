@@ -28,10 +28,32 @@ TIMES = ("min_us", "avg_us", "max_us", "sum_us", "total_us")
 PERCENTILES = ("percentile_samples", "p50_us", "p99_us", "p99_tail_samples")
 SCALARS = {"endpoint_setup_us": "endpoint_setup_us", "exchange_ids_us": "exchange_ids_us",
            "batch_ready_us": "batch_ready_us", "connections/s": "connections_per_s"}
-AXES = ("mgmt_proto", "scenario", "connections", "process_pairs", "tp_aware", "segment_bytes")
+AXES = ("mgmt_proto", "scenario", "connections", "process_pairs", "tp_aware", "segment_bytes",
+        "seg_pre_jetty", "token_id_mode")
 BATCH_PHASES = ("exchange_segments", "exchange_tps", "sync_create", "sync_register_seg",
                 "sync_import_seg", "sync_get_tp", "sync_import_jetty", "sync_bind_jetty")
 TRACE_BATCH_PHASES = ("exchange_ids", "batch_ready")
+
+
+def segment_settings(settings):
+    size = int(settings["segment_bytes"])
+    layout = int(settings.get("seg_pre_jetty", int(size > 0)))
+    token = settings.get("token_id_mode", "table" if size else "none")
+    if layout not in (0, 1) or token not in ("none", "table", "entry"):
+        raise ValueError("Invalid segment layout or token mode")
+    if (size == 0 and (layout or token != "none")) or (size > 0 and token == "none"):
+        raise ValueError("Segment layout/token mode does not match segment_bytes")
+    return {"seg_pre_jetty": layout, "token_id_mode": token}
+
+
+def phase_count(result, phase, count):
+    if phase in (*SEGMENT_SETUP, *SEGMENT_TEARDOWN, "register_mr", "deregister_mr") and not result["seg_pre_jetty"]:
+        return 1 if count else 0
+    return count
+
+
+def phase_scope(result, phase):
+    return "batch_call" if phase_count(result, phase, 2) == 1 else "call"
 
 
 def phase_names(result):
@@ -63,7 +85,7 @@ def measurement(token):
 def parse_output(text):
     result = {"phases": {}, "samples": {}, "memory": {}, "has_sample_stats": False, "verified": False,
               "connections": None, "errors": [], "tp_aware": False, "segment_bytes": 0, "batches": {},
-              "detailed": False}
+              "detailed": False, "seg_pre_jetty": 0, "token_id_mode": "none"}
     config_seen = False
     for line in text.splitlines():
         fields = line.split()
@@ -89,13 +111,17 @@ def parse_output(text):
             elif key == "stage_percentiles":
                 result["has_sample_stats"] = True
             elif key == "benchmark_config":
-                if config_seen or len(fields) != 3:
+                if config_seen:
                     raise ValueError("Malformed or duplicate benchmark_config")
                 settings = dict(field.split("=", 1) for field in fields[1:])
+                if set(settings) not in ({"tp_aware", "segment_bytes"},
+                                        {"tp_aware", "segment_bytes", "seg_pre_jetty", "token_id_mode"}):
+                    raise ValueError("Malformed benchmark_config")
                 aware, size = int(settings["tp_aware"]), int(settings["segment_bytes"])
                 if aware not in (0, 1) or not 0 <= size <= 2**32 - 1:
                     raise ValueError("Invalid benchmark_config")
                 result["tp_aware"], result["segment_bytes"] = bool(aware), size
+                result.update(segment_settings(settings))
                 result["detailed"] = True
                 config_seen = True
             elif key == "stage_batch_ns":
@@ -151,13 +177,14 @@ def validate(result, count, verify, mgmt_proto=None):
             errors.append("Detailed measurement is missing raw samples")
     for phase in required:
         stage = result["phases"].get(phase)
-        if stage is None or (stage["ok"], stage["failed"], stage["skipped"]) != (count, 0, 0):
+        expected = phase_count(result, phase, count)
+        if stage is None or (stage["ok"], stage["failed"], stage["skipped"]) != (expected, 0, 0):
             errors.append(f"Incomplete counts for {phase}")
         elif any(stage[key] is None for key in TIMES):
             errors.append(f"Incomplete timing for {phase}")
     if result["has_sample_stats"] or result["samples"]:
         for phase in (*required, LOCAL_SETUP):
-            if len(result["samples"].get(phase, ())) != count:
+            if len(result["samples"].get(phase, ())) != phase_count(result, phase, count):
                 errors.append(f"Incomplete sample series for {phase}")
         if not errors:
             for phase, stage in result["phases"].items():
@@ -165,7 +192,9 @@ def validate(result, count, verify, mgmt_proto=None):
                 if not math.isclose(sum(raw) / 1000, stage["sum_us"], abs_tol=0.0005):
                     errors.append(f"Sample sum does not match {phase} timing")
             local = result["samples"][LOCAL_SETUP]
-            setup_samples = [result["samples"][phase] for phase in setup]
+            setup_samples = [result["samples"][phase] for phase in setup
+                             if phase_count(result, phase, count) == count and
+                             (phase not in SEGMENT_SETUP or result["seg_pre_jetty"])]
             if any(total != sum(stages) for total, stages in zip(local, zip(*setup_samples))):
                 errors.append("Local setup sample does not match its phase samples")
         required_scopes = {"verify"} if verify else set()
@@ -216,8 +245,9 @@ def input_rounds(directory, source):
                     error = str(exc)
             processes.append({**process, "log": str(directory / log) if log else "",
                               "text": content, "error": error})
-        yield {**job, "mgmt_proto": job.get("mgmt_proto", "tcp"), "tp_aware": job.get("tp_aware", False),
-               "segment_bytes": job.get("segment_bytes", 0), "source": source, "processes": processes}
+        job = {"segment_bytes": 0, **job}
+        yield {**job, **segment_settings(job), "mgmt_proto": job.get("mgmt_proto", "tcp"),
+               "tp_aware": job.get("tp_aware", False), "source": source, "processes": processes}
 
 
 def transcript_round(path, name):
@@ -237,7 +267,7 @@ def transcript_round(path, name):
     for i, (mark, role) in enumerate(zip(starts, roles)):
         block = text[mark.start():starts[i+1].start() if i+1 < len(starts) else len(text)]
         parsed = parse_output(block)
-        configs.add((parsed["tp_aware"], parsed["segment_bytes"]))
+        configs.add((parsed["tp_aware"], parsed["segment_bytes"], parsed["seg_pre_jetty"], parsed["token_id_mode"]))
         counts.add(parsed["connections"])
         verify |= parsed["verified"]
         fields = mark[0].split()
@@ -249,15 +279,18 @@ def transcript_round(path, name):
         raise ValueError("Transcript connection count is missing or differs between roles")
     if len(configs) != 1:
         raise ValueError("Transcript peers must use the same TP and segment settings")
-    tp_aware, segment_bytes = configs.pop()
+    tp_aware, segment_bytes, seg_pre_jetty, token_id_mode = configs.pop()
     return {"source": str(path), "round": 1, "scenario": name, "connections": counts.pop(),
             "mgmt_proto": protocol,
             "tp_aware": tp_aware, "segment_bytes": segment_bytes,
+            "seg_pre_jetty": seg_pre_jetty, "token_id_mode": token_id_mode,
             "process_pairs": 1, "repeat": 1, "verify": verify, "error": None,
             "transcript": True, "processes": processes}
 
 
 def evaluate(job):
+    job = {"segment_bytes": 0, **job}
+    job.update(segment_settings(job))
     expected = {(role, pair) for role in ROLES for pair in range(1, job["process_pairs"] + 1)}
     seen = set()
     processes = []
@@ -267,6 +300,8 @@ def evaluate(job):
         problems = validate(result, job["connections"], job["verify"], job["mgmt_proto"])
         if (result["tp_aware"], result["segment_bytes"]) != (job.get("tp_aware", False), job.get("segment_bytes", 0)):
             problems.append("TP/segment settings differ from the scheduled configuration")
+        if any(result[key] != job[key] for key in ("seg_pre_jetty", "token_id_mode")):
+            problems.append("Segment layout/token mode differs from the scheduled configuration")
         key = process["role"], process["pair"]
         if key in seen or key not in expected:
             problems.append("Unexpected or duplicate process")
@@ -291,6 +326,7 @@ def summarize(jobs):
     planned = defaultdict(int)
     for job in jobs:
         job = {"tp_aware": False, "segment_bytes": 0, **job}
+        job.update(segment_settings(job))
         evaluated, errors = evaluate(job)
         axes = tuple(job[key] for key in AXES)
         planned[axes] += 1
@@ -308,10 +344,11 @@ def summarize(jobs):
             for phase, stage in result["phases"].items():
                 raw = result["samples"].get(phase, ())
                 values = distribution(raw, 1000) if len(raw) == stage["ok"] else {}
-                stage_rows.append({**record, "phase": phase, **stage, **values})
+                scope = phase_scope(result, phase)
+                stage_rows.append({**record, "phase": phase, "scope": scope, **stage, **values})
             local = result["samples"].get(LOCAL_SETUP)
             if local:
-                stage_rows.append({**record, "phase": LOCAL_SETUP, "ok": len(local),
+                stage_rows.append({**record, "phase": LOCAL_SETUP, "scope": "call", "ok": len(local),
                                    "failed": 0, "skipped": 0, "avg_us": statistics.fmean(local) / 1000,
                                    "min_us": min(local) / 1000, "max_us": max(local) / 1000,
                                    "sum_us": sum(local) / 1000, **distribution(local, 1000)})
@@ -336,6 +373,7 @@ def summarize(jobs):
             raw = list(itertools.chain.from_iterable(item["samples"].get(phase, ()) for item in processes))
             pct = distribution(raw, 1000) if len(raw) == ok else {"percentile_samples": len(raw)}
             summary.append({**info, "metric": phase, "connection_samples": ok,
+                            "scope": phase_scope(ident, phase),
                             "avg_us": duration / ok,
                             "min_us": min(stage["min_us"] for stage in samples),
                             "max_us": max(stage["max_us"] for stage in samples),
@@ -346,6 +384,7 @@ def summarize(jobs):
         expected = sum(item["connections"] for item in processes)
         if local and len(local) == expected:
             summary.append({**info, "metric": LOCAL_SETUP, "connection_samples": expected,
+                            "scope": "call",
                             "avg_us": statistics.fmean(local) / 1000, "min_us": min(local) / 1000,
                             "max_us": max(local) / 1000, "sum_us": sum(local) / 1000,
                             **distribution(local, 1000)})
@@ -355,11 +394,13 @@ def summarize(jobs):
             else:
                 samples = [item[metric] for item in processes]
             summary.append({**info, "metric": metric, "avg_us": statistics.fmean(samples),
+                            "scope": "batch",
                             "min_us": min(samples), "max_us": max(samples), **distribution(samples)})
         for metric in BATCH_PHASES:
             samples = [item["batches"][metric] for item in processes if metric in item["batches"]]
             if len(samples) == len(processes):
                 summary.append({**info, "metric": metric, "avg_us": statistics.fmean(samples) / 1000,
+                                "scope": "batch",
                                 "min_us": min(samples) / 1000, "max_us": max(samples) / 1000,
                                 **distribution(samples, 1000)})
 
@@ -379,9 +420,9 @@ def write_tables(out, jobs):
     process_keys = ident + ("role", "pair", "port", "jetty_id", "exit_code", "log", "valid_round")
     write_csv(out / "rounds.csv", rounds, ident + ("valid", "error"))
     write_csv(out / "processes.csv", processes, process_keys + tuple(SCALARS.values()) + ("verified", "error"))
-    write_csv(out / "stages.csv", stages, process_keys + ("phase",) + COUNTS + TIMES + PERCENTILES)
+    write_csv(out / "stages.csv", stages, process_keys + ("phase", "scope") + COUNTS + TIMES + PERCENTILES)
     write_csv(out / "summary.csv", summary, (*AXES, "role", "valid_rounds", "scheduled_rounds",
-              "process_samples", "metric", "connection_samples", "avg_us", "min_us", "max_us",
+              "process_samples", "metric", "scope", "connection_samples", "avg_us", "min_us", "max_us",
               "sum_us", "mean_process_total_us", *PERCENTILES))
     memory_keys = (*AXES, "role", "scope", "phase", "bytes")
     memory_groups = defaultdict(list)
@@ -409,10 +450,10 @@ def write_bottlenecks(path, rounds, summary):
         "# URMA 建连时延分析", "",
         f"完整成功轮次 {sum(row['valid'] for row in rounds)} / {len(rounds)}。",
         "统计使用完整成功轮次。阶段明细、内存样本和异常原因见 stages.csv、memory.csv 和 rounds.csv。", "",
-        "| 管理通道 | 场景 | 每进程连接对 | 并发进程对 | TP aware | segment 字节 | 端 | 有效轮 | 本地建联 p50 / p99 | 最慢建联步骤 | 最慢拆连步骤 | 最慢进程就绪 p50 / p99（ms） |",
-        "| --- | --- | ---: | ---: | --- | ---: | --- | ---: | --- | --- | --- | ---: |",
+        "| 管理通道 | 场景 | 每进程连接对 | 并发进程对 | TP aware | segment 字节 | 每 Jetty segment | token 模式 | 端 | 有效轮 | 本地建联 p50 / p99 | 最慢建联步骤 | 最慢拆连步骤 | 最慢进程就绪 p50 / p99（ms） |",
+        "| --- | --- | ---: | ---: | --- | ---: | --- | --- | --- | ---: | --- | --- | --- | ---: |",
     ]
-    for (protocol, scenario, connections, pairs, aware, segment_bytes, role), metrics in sorted(grouped.items()):
+    for (protocol, scenario, connections, pairs, aware, segment_bytes, per_jetty, token_mode, role), metrics in sorted(grouped.items()):
         setup_names = [phase for phase in (*SETUP, *SEGMENT_SETUP, "get_tp") if phase in metrics]
         teardown_names = [phase for phase in (*TEARDOWN, *SEGMENT_TEARDOWN) if phase in metrics]
         stat = "p50_us" if all("p50_us" in metrics[phase] for phase in (*setup_names, *teardown_names)) else "avg_us"
@@ -421,9 +462,11 @@ def write_bottlenecks(path, rounds, summary):
         ready = metrics["slowest_batch_ready_us"]
         label = scenario.replace("|", "\\|").replace("\n", " ")
         local = format_phase(metrics[LOCAL_SETUP]) if LOCAL_SETUP in metrics else "—"
-        lines.append(f"| {protocol} | {label} | {connections} | {pairs} | {aware} | {segment_bytes} | {role} | {ready['valid_rounds']} | "
-                     f"{local} | {format_phase(setup, setup['metric'] + ' ')} | "
-                     f"{format_phase(teardown, teardown['metric'] + ' ')} | "
+        setup_label = setup["metric"] + (" [batch_call]" if setup["scope"] == "batch_call" else "")
+        teardown_label = teardown["metric"] + (" [batch_call]" if teardown["scope"] == "batch_call" else "")
+        lines.append(f"| {protocol} | {label} | {connections} | {pairs} | {aware} | {segment_bytes} | {per_jetty} | {token_mode} | {role} | {ready['valid_rounds']} | "
+                     f"{local} | {format_phase(setup, setup_label + ' ')} | "
+                     f"{format_phase(teardown, teardown_label + ' ')} | "
                      f"{ready['p50_us']/1000:.3f} / {ready['p99_us']/1000:.3f} (n={ready['percentile_samples']}) |")
     if grouped:
         lines += ["", "按阶段 p50 排序。只有汇总日志时，阶段列显示带标签的均值。"

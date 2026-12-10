@@ -93,7 +93,11 @@ EID，并使用 `--jetty-id` 指定约定 ID。
 
 两端可添加 `--tp-aware`，也接受 perftest 的 `--tp_aware` 写法。两种路径均由 `--device`、`--eid-index` 选择本地端点。显式 TP 路径按本地和远端 Jetty 的 EID 调用 `urma_get_tp_list()` 获取一个 RTP handle，交换两端 handle/PSN，然后调用 `urma_import_jetty_ex()` 和 `urma_bind_jetty_ex()`。默认路径调用 `urma_import_jetty()` 和 `urma_bind_jetty()`，TP 处理由运行库与 provider 完成。该选项遵循本地 SDK 的 perftest RC/RTP 流程。
 
-`--segment-bytes N` 为每条连接增加独立的 N 字节业务内存段，默认 0 表示仅测 Jetty。此路径使用预先触页的普通内存、无 token 鉴权、READ/WRITE 权限和显式 token ID 分配。segment 注册本身仍会产生页固定及驱动映射等成本。两端保持相同模式和大小，新版本启动时协商这些设置。
+`--segment-bytes N` 为每个 Jetty 预留 N 字节，默认 0 表示仅测 Jetty。启用后默认注册一个覆盖本批次 `N × connections` 字节的共享 segment，申请一次 token 并导入一次远端 segment，与 UMDK perftest 的默认共享方式对齐。添加 `--seg_pre_jetty` 可逐 Jetty 注册独立 segment。两端协商 segment 大小、布局和 token 模式。
+
+`--token-id-mode table` 调用普通 `urma_alloc_token_id()`，是本地 UDMA provider 的 table mode，也是 perftest 当前使用的接口。`--token-id-mode entry` 调用 `urma_alloc_token_id_ex()` 并设置 `multi_seg=0`，需要 SDK 提供该扩展接口。两种布局的每个 token 均只注册一个 segment，可以分别测量 entry 和 table 模式。缓冲区按页对齐，显式设置 READ/WRITE、URMA_TOKEN_NONE、URMA_TOKEN_ID_VALID 和 URMA_NON_CACHEABLE。
+
+阶段样本保留 `seg_pre_jetty` 和 `token_id_mode`。共享布局的内存 API 每批调用一次，统一报表将其标为 `scope=batch_call`。`local_setup` 是逐 Jetty API 样本和，共享内存耗时由独立阶段和 `batch_ready` 覆盖。历史日志缺少新字段时按旧版的逐 Jetty、table mode 解释。参数审查与旧数据含义见 [UMDK 接口对齐审查](docs/umdk-parameter-audit.md)。
 
 | 指标 | 起止边界 |
 | --- | --- |
@@ -107,18 +111,22 @@ EID，并使用 `--jetty-id` 指定约定 ID。
 | `import_jetty / bind_jetty` | 按所选路径分别调用普通或扩展 API |
 | `sync_*` | 对应阶段的双端状态确认及对端等待 |
 
-逐连接资源操作保留原始样本和 p50/p99。交换及同步的 `stage_batch_ns` 每轮各产生一个整批样本。`local_setup` 对同一连接的全部已启用建立阶段求和，涵盖可选 segment 与 TP 获取操作。`batch_ready_us` 同时涵盖这些阶段、标识交换和双端同步。segment 注册成功后，双方先完成远端段取消导入的确认，再注销本地段并释放内存。
+逐连接资源操作保留原始样本和 p50/p99。共享 segment 的内存阶段每批产生一个样本，标记为 `batch_call`。交换及同步的 `stage_batch_ns` 每轮各产生一个整批样本。`local_setup` 对同一连接的已启用建立阶段求和，独立 segment 模式包含内存操作，共享内存单列。`batch_ready_us` 涵盖两种布局下的全部建立阶段、标识交换和双端同步。segment 注册成功后，双方先完成远端段取消导入的确认，再注销本地段并释放内存。
 
 两端在现有命令后分别添加下面的参数即可对照。先固定两端设备、EID、连接数、内存大小、并发进程与预热条件。
 
 ```sh
-# 默认 TP 处理，额外测量每连接 4 KiB segment
+# 默认 TP 处理，共享 segment，字节数为 4096 × 连接数
 --segment-bytes 4096
-# 显式 TP 获取、交换及绑定，同样测量每连接 4 KiB segment
+# 显式 TP 获取、交换及绑定，保持相同内存布局
 --segment-bytes 4096 --tp-aware
+# 复现每 Jetty 独立 segment 的布局
+--segment-bytes 4096 --seg_pre_jetty
 ```
 
-双端需重新构建同一版二进制。该版参数协商协议为 v2，会检查对端版本及配置。
+双端需重新构建同一版二进制。无 segment 时参数协商协议为 v2，启用 segment 时为 v3，
+会检查对端版本、内存布局和 token 模式。完整对齐参数、CM 打点口径及复测步骤见
+[测试方法复核](docs/rdma-urma-methodology-audit.md)。
 
 ### 内存管理打点
 

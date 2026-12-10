@@ -17,8 +17,15 @@ struct endpoint {
     void *verify_buffer;
     struct memory_timing memory;
     bool tp_aware;
+    bool seg_pre_jetty;
+    bool token_id_entry;
     uint32_t segment_bytes;
 };
+
+static inline const char *token_id_mode(uint32_t segment_bytes, bool entry)
+{
+    return segment_bytes == 0 ? "none" : entry ? "entry" : "table";
+}
 
 bool endpoint_open(struct endpoint *ep, char *device, uint32_t eid_index, uint32_t count);
 bool endpoint_close(struct endpoint *ep);

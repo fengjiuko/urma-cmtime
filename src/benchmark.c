@@ -102,11 +102,9 @@ typedef unsigned char wire_id[URMA_EID_SIZE + 2 * sizeof(uint32_t)];
 typedef unsigned char wire_segment[URMA_EID_SIZE + 7 * sizeof(uint32_t)];
 typedef uint32_t wire_tp[3];
 
-static bool step_enabled(const struct endpoint *ep, enum step step)
+static bool segment_step(enum step step)
 {
     switch (step) {
-    case GET_TP:
-        return ep->tp_aware;
     case ALLOC_SEG_BUFFER:
     case INIT_SEG_BUFFER:
     case ALLOC_TOKEN_ID:
@@ -116,10 +114,23 @@ static bool step_enabled(const struct endpoint *ep, enum step step)
     case UNREGISTER_SEG:
     case FREE_TOKEN_ID:
     case FREE_SEG_BUFFER:
-        return ep->segment_bytes != 0;
-    default:
         return true;
+    default:
+        return false;
     }
+}
+
+static bool step_enabled(const struct endpoint *ep, enum step step)
+{
+    if (step == GET_TP) {
+        return ep->tp_aware;
+    }
+    return !segment_step(step) || ep->segment_bytes != 0;
+}
+
+static uint32_t segment_count(const struct endpoint *ep, uint32_t count)
+{
+    return ep->seg_pre_jetty ? count : 1;
 }
 
 static void encode_id(wire_id wire, const urma_jetty_id_t *id)
@@ -254,7 +265,8 @@ static void print_samples(const char *phase, uint64_t *samples, uint32_t count)
            phase, count, samples[p50_index] / 1000.0, samples[p99_index] / 1000.0);
 }
 
-static urma_status_t run_operation(struct endpoint *ep, struct connection *conn, enum step step)
+static urma_status_t run_operation(struct endpoint *ep, struct connection *conn, enum step step,
+                                   size_t segment_size)
 {
     urma_status_t status;
     switch (step) {
@@ -266,21 +278,30 @@ static urma_status_t run_operation(struct endpoint *ep, struct connection *conn,
         if (page_size <= 0) {
             return URMA_FAIL;
         }
-        int rc = posix_memalign(&conn->buffer, (size_t)page_size, ep->segment_bytes);
+        int rc = posix_memalign(&conn->buffer, (size_t)page_size, segment_size);
         errno = rc;
         return rc == 0 ? URMA_SUCCESS : URMA_FAIL;
     }
     case INIT_SEG_BUFFER:
-        memset(conn->buffer, 0, ep->segment_bytes);
+        memset(conn->buffer, 0, segment_size);
         return URMA_SUCCESS;
     case ALLOC_TOKEN_ID:
-        conn->token_id = urma_alloc_token_id(ep->context);
+#ifdef HAVE_URMA_ALLOC_TOKEN_ID_EX
+        if (ep->token_id_entry) {
+            urma_token_id_flag_t flag = {.bs.multi_seg = 0};
+            conn->token_id = urma_alloc_token_id_ex(ep->context, flag);
+        } else
+#endif
+        {
+            conn->token_id = urma_alloc_token_id(ep->context);
+        }
         return conn->token_id != NULL ? URMA_SUCCESS : URMA_FAIL;
     case REGISTER_SEG: {
-        urma_seg_cfg_t cfg = {.va = (uintptr_t)conn->buffer, .len = ep->segment_bytes,
+        urma_seg_cfg_t cfg = {.va = (uintptr_t)conn->buffer, .len = segment_size,
             .flag.bs.access = URMA_ACCESS_READ | URMA_ACCESS_WRITE,
             .flag.bs.token_policy = URMA_TOKEN_NONE, .flag.bs.token_id_valid = URMA_TOKEN_ID_VALID,
-            .token_id = conn->token_id};
+            .flag.bs.cacheable = URMA_NON_CACHEABLE, .token_id = conn->token_id,
+            .token_value = ep->token};
         conn->local_segment = urma_register_seg(ep->context, &cfg);
         return conn->local_segment != NULL ? URMA_SUCCESS : URMA_FAIL;
     }
@@ -404,6 +425,12 @@ static bool run_step(struct endpoint *ep, struct connection *connections, uint32
     if (!step_enabled(ep, step)) {
         return true;
     }
+    size_t segment_size = ep->segment_bytes;
+    if (segment_step(step)) {
+        /* A shared segment covers the whole batch and only connection 0 owns it. */
+        segment_size *= ep->seg_pre_jetty ? 1 : count;
+        count = segment_count(ep, count);
+    }
     uint64_t start = now_ns();
     for (uint32_t i = 0; i < count; ++i) {
         if (!operation_needed(&connections[i], step)) {
@@ -412,7 +439,7 @@ static bool run_step(struct endpoint *ep, struct connection *connections, uint32
 
         errno = 0;
         uint64_t started = now_ns();
-        urma_status_t status = run_operation(ep, &connections[i], step);
+        urma_status_t status = run_operation(ep, &connections[i], step, segment_size);
         int operation_errno = errno;
         uint64_t elapsed = now_ns() - started;
         if (status == URMA_SUCCESS) {
@@ -446,8 +473,9 @@ static void print_stats(const struct endpoint *ep, const struct step_stats stats
             continue;
         }
         const struct step_stats *s = &stats[step];
+        uint32_t expected = segment_step(step) ? segment_count(ep, count) : count;
         printf("%-17s %9u %9u %9u", step_name[step], s->succeeded, s->failed,
-               count - s->succeeded - s->failed);
+               expected - s->succeeded - s->failed);
         if (s->succeeded > 0) {
             printf(" %12.3f %12.3f %12.3f %12.3f",
                    s->min / 1000.0, s->sum / (1000.0 * s->succeeded), s->max / 1000.0,
@@ -490,7 +518,7 @@ static bool establish(struct control *control, struct endpoint *ep, struct conne
             return false;
         }
         uint64_t start = now_ns();
-        ok = exchange_segments(control, connections, count, local, remote);
+        ok = exchange_segments(control, connections, segment_count(ep, count), local, remote);
         timing->duration[EXCHANGE_SEGMENTS] = now_ns() - start;
         timing->attempted[EXCHANGE_SEGMENTS] = true;
         if (!ok) {
@@ -542,7 +570,9 @@ bool run_round(struct control *control, struct endpoint *ep, uint32_t count, enu
     wire_id *remote = calloc(count, sizeof(wire_segment));
     /* One series per phase, plus the sum of enabled setup calls per connection. */
     uint64_t *samples = measured ? calloc((size_t)(STEP_COUNT + 1) * count, sizeof(*samples)) : NULL;
-    bool allocated = connections != NULL && local != NULL && remote != NULL &&
+    bool segment_fits = ep->seg_pre_jetty || ep->segment_bytes == 0 ||
+                        count <= SIZE_MAX / ep->segment_bytes;
+    bool allocated = segment_fits && connections != NULL && local != NULL && remote != NULL &&
                      (!measured || samples != NULL);
     if (!allocated) {
         fprintf(stderr, "Allocate benchmark state for %u connections failed\n", count);
@@ -603,9 +633,11 @@ bool run_round(struct control *control, struct endpoint *ep, uint32_t count, enu
 
         if (measured) {
             printf("timing_begin version=1 stack=urma mode=%s role=%s group=rc_rtp connections=%u"
-                   " tp_aware=%u segment_bytes=%u shared_receive=1 threads=1\n",
+                   " tp_aware=%u segment_bytes=%u shared_receive=1 threads=1"
+                   " seg_pre_jetty=%u token_id_mode=%s\n",
                    control->protocol == CONTROL_UB ? "ub" : "tcp",
-                   control->server ? "server" : "client", count, ep->tp_aware, ep->segment_bytes);
+                   control->server ? "server" : "client", count, ep->tp_aware, ep->segment_bytes,
+                   ep->seg_pre_jetty, token_id_mode(ep->segment_bytes, ep->token_id_entry));
             print_stats(ep, stats, count, exchange_ns, exchanged, ready_ns, ready);
             if (exchanged) {
                 printf("stage_batch_ns exchange_ids %" PRIu64 "\n", exchange_ns);
@@ -630,7 +662,7 @@ bool run_round(struct control *control, struct endpoint *ep, uint32_t count, enu
                 uint64_t *setup = samples + (size_t)STEP_COUNT * count;
                 for (uint32_t i = 0; i < count; ++i) {
                     for (enum step step = CREATE_JETTY; step <= BIND_JETTY; ++step) {
-                        if (step_enabled(ep, step)) {
+                        if (step_enabled(ep, step) && (!segment_step(step) || ep->seg_pre_jetty)) {
                             setup[i] += stats[step].samples[i];
                         }
                     }

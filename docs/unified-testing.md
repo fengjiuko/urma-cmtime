@@ -1,5 +1,10 @@
 # URMA 与 RDMA 统一建联打点测试步骤
 
+打点函数、计时起止位置和阶段包含关系见 [打点逻辑及函数调用位置](timing-call-sites.md)。
+
+2026-12-10 的 [测试方法复核](rdma-urma-methodology-audit.md) 补充了社区源码对照、
+CM 平均值口径、应用队列打点和复测矩阵。本轮新增参数需在双端更新并重新编译后使用。
+
 在服务端 A 和客户端 B 使用同版代码与 SDK。下面用 A 的管理地址
 `90.96.13.115` 举例。两端的设备、EID 索引、GID 索引和 RDMA 网络接口按现场填写。
 各组测试依次执行，先启动 A，再启动 B。
@@ -126,8 +131,9 @@ DEV=mlx5_0 IB_PORT=1 GID_IDX=3 SERVER_ADDR=90.96.13.115 \
 结果写入 OUTDIR 下的 `rdma-tcp-server.log` 和 `rdma-tcp-client.log`。
 
 比较带业务缓冲区的建联时，在两端设置与 URMA 相同的 `SEGMENT_BYTES` 后重跑本节。
-例如，`export SEGMENT_BYTES=4096` 为每个 QP 分配并清零一个 4 KiB 缓冲区、
-注册 MR，同步注册结果，再通过 TCP 交换远端地址、长度和 rkey。
+例如，`export SEGMENT_BYTES=4096` 默认分配并清零一个 `4096 × N` 字节共享缓冲区、
+注册一次 MR，同步注册结果，再通过 TCP 交换远端地址、长度和 rkey。
+双端设置 `SEG_PRE_QP=1` 后改为逐 QP 独立注册，复现历史布局。
 这些建立阶段计入 `batch_ready`，注销 MR 和释放缓冲区单列在拆除阶段。
 `SEGMENT_BYTES=0` 是默认的纯建联基线。RDMA TCP 和 RDMA CM 都可先用该基线比较。
 
@@ -169,12 +175,21 @@ CONTROLLER_ADDR=90.96.13.115 BIND_IF=enp39s0f0np0 \
 
 ```sh
 export TP_AWARE=1 SEGMENT_BYTES=4096
+export SEG_PRE_JETTY=0 TOKEN_ID_MODE=table
 export LOGDIR="$HOME/cmtime_out/unified-tp-segment"
 ```
 
 如需独立收发验证，两端同时设置 `VERIFY=1`。该验证在正式计时结束后执行。
 业务 segment 注册、导入、TP 获取、TP 信息交换和 Jetty 绑定均有各自阶段样本。
 轮次握手会核对 TP 模式与 segment 大小。
+
+`SEG_PRE_JETTY=0` 让本批 Jetty 共用一个大小为 `SEGMENT_BYTES × N` 的 segment，
+对应 UMDK perftest 的默认共享方式。RDMA TCP 默认也采用共享布局。
+独立布局对照时，URMA 设置 `SEG_PRE_JETTY=1`，RDMA 设置 `SEG_PRE_QP=1`。
+两种布局分别保留结果目录。
+`TOKEN_ID_MODE=table` 复用普通 token 分配接口；`entry` 使用
+`urma_alloc_token_id_ex(..., multi_seg=0)`，每个 token 注册一个 segment。
+旧版 SEG 数据使用逐 Jetty table mode，见 [参数与数据口径审查](umdk-parameter-audit.md)。
 
 ## 8. 统一检查与汇总
 

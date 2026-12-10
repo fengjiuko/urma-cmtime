@@ -1,0 +1,62 @@
+{
+  "linux-rdma/rdma-core": {
+    "commit": "035047aa52f787fb981da5a1f040f6e6d7dbb688",
+    "files": [
+      {
+        "path": "librdmacm/examples/cmtime.c",
+        "url": "https://raw.githubusercontent.com/linux-rdma/rdma-core/035047aa52f787fb981da5a1f040f6e6d7dbb688/librdmacm/examples/cmtime.c",
+        "sha256": "17e6ac0aab823e2776f4a882485f875c9ee6fa812cfe943523089ad275a32d33"
+      },
+      {
+        "path": "librdmacm/man/cmtime.1",
+        "url": "https://raw.githubusercontent.com/linux-rdma/rdma-core/035047aa52f787fb981da5a1f040f6e6d7dbb688/librdmacm/man/cmtime.1",
+        "sha256": "a8782a87b4bf3e139cbcebdb46de605939cf1daf2e4d48de5c1dceeaafdb987a"
+      },
+      {
+        "path": "librdmacm/cma.c",
+        "url": "https://raw.githubusercontent.com/linux-rdma/rdma-core/035047aa52f787fb981da5a1f040f6e6d7dbb688/librdmacm/cma.c",
+        "sha256": "ceba21e4087f19006f63789d722cbc511a13aec2b4e248b1d424b9f9dc8248df"
+      }
+    ]
+  },
+  "linux-rdma/perftest": {
+    "commit": "8bf320a9568845b76e7a7c1638131d8c6b2dbade",
+    "files": [
+      {
+        "path": "README",
+        "url": "https://raw.githubusercontent.com/linux-rdma/perftest/8bf320a9568845b76e7a7c1638131d8c6b2dbade/README",
+        "sha256": "24180bae200fede7e5573fdc4f94f00b2cfb9ef21ace9f6a036164da6ca906e6"
+      },
+      {
+        "path": "src/perftest_parameters.h",
+        "url": "https://raw.githubusercontent.com/linux-rdma/perftest/8bf320a9568845b76e7a7c1638131d8c6b2dbade/src/perftest_parameters.h",
+        "sha256": "403bf4dafb1cd77a319ca94539c92e436d70adee62103cd5189c4ebfab23719c"
+      },
+      {
+        "path": "src/perftest_parameters.c",
+        "url": "https://raw.githubusercontent.com/linux-rdma/perftest/8bf320a9568845b76e7a7c1638131d8c6b2dbade/src/perftest_parameters.c",
+        "sha256": "c9f76080bc3020f658ea06665f4dcbf6aa2b02c640131b0b32edde472c132911"
+      },
+      {
+        "path": "src/perftest_resources.c",
+        "url": "https://raw.githubusercontent.com/linux-rdma/perftest/8bf320a9568845b76e7a7c1638131d8c6b2dbade/src/perftest_resources.c",
+        "sha256": "8f8868866e15ba424bd02d24d8c903c01e54be30608f5896bf78799fb3d841eb"
+      },
+      {
+        "path": "src/perftest_communication.c",
+        "url": "https://raw.githubusercontent.com/linux-rdma/perftest/8bf320a9568845b76e7a7c1638131d8c6b2dbade/src/perftest_communication.c",
+        "sha256": "b374dfdcd8884c60bc21935d7640ef7a4337f2fe315fd8f74e8bf1cd6fe7a1f5"
+      },
+      {
+        "path": "src/write_bw.c",
+        "url": "https://raw.githubusercontent.com/linux-rdma/perftest/8bf320a9568845b76e7a7c1638131d8c6b2dbade/src/write_bw.c",
+        "sha256": "708273d70c7739bf9fcbae4ece0af1c6a41a2aa1bfece424139b6f8b13c376da"
+      },
+      {
+        "path": "src/send_bw.c",
+        "url": "https://raw.githubusercontent.com/linux-rdma/perftest/8bf320a9568845b76e7a7c1638131d8c6b2dbade/src/send_bw.c",
+        "sha256": "714d650180ca2e9b163ade15cd371543ba48bfb309aaeb8a79d442b71ecbfeea"
+      }
+    ]
+  }
+}

@@ -44,6 +44,11 @@ CSV 与瓶颈报告记录 `mgmt_proto`，图例同时展示场景和管理通道
 `--tp-aware --segment-bytes 4096`。默认值为 false 和 0。调度记录、CSV 和图例保留
 这两项配置，报告按各自配置聚合。对照自动 TP 与显式 TP 时使用独立结果目录。
 新日志还保留 `stage_batch_ns`，对应 segment/TP 交换和各阶段同步的整批耗时。
+配置可设置 `"seg_pre_jetty": true` 逐 Jetty 注册内存，默认 false 使用共享 segment。
+`"token_id_mode": "table"` 是默认的普通接口，`"entry"` 使用 SDK 扩展接口。
+配对扫测的同名环境变量为 `SEG_PRE_JETTY=0|1` 和 `TOKEN_ID_MODE=table|entry`。
+扫测握手、CSV 和图例均保留布局与 token 模式，历史 SEG 日志按逐 Jetty table mode 读取。
+共享 segment 的内存阶段只有一个样本，`stages.csv` 和统一报表用 `batch_call` 标记。
 这些批量指标在 `summary.csv` 中按跨轮样本计算 p50/p99。
 历史日志按 TCP 处理。UB 批测的管理寻址和就绪检查均使用 EID、Jetty ID
 和进程日志。
@@ -149,8 +154,16 @@ CM 客户端的 cm_connect 包含 RTR/RTS 属性准备、状态转换和 establi
 URMA 的 batch_ready 从业务 Jetty 创建开始，到双端绑定确认结束。
 启用 segment 时，该窗口包含额外内存准备，配置列会记录大小。
 与当前 RDMA QP 建联基线对照时使用 segment_bytes=0。
-RDMA MR 注册在当前基线中标为 not_measured，URMA 独有的 Jetty 导入和 TP 操作保留独立指标。
+RDMA TCP 在 segment_bytes>0 时测量 MR 注册；CM 的 MR 注册标为 not_measured。
+URMA 独有的 Jetty 导入和 TP 操作保留独立指标。
 零条连接的 TCP 结果仅用于空批次开销参考。
 
 统一脚本要求完整的版本化结果块，缺失样本或失败的结果块会报错。
 历史汇总日志继续使用原来的分析工具，新增边界和分位数需要重新采集。
+
+2026-12-10 修订见 [测试方法复核](../docs/rdma-urma-methodology-audit.md)。
+RDMA TCP 默认共享 MR，`SEG_PRE_QP=1` 对应原生 `--seg-pre-qp`，恢复历史逐 QP 布局。
+CM 的 `CM_THREADS` 默认 1，可设置 4 做排队对照，轮次握手会核对线程数。
+CM 增加 connect/accept 调用和 request/response 应用工作队列等待样本。
+统一 CSV 增加 avg_us，同名 CM 的 scope=async 与 scope=batch 分组保存。
+scope=batch_call 表示共享资源的一次调用，queue_wait 表示应用工作队列等待。

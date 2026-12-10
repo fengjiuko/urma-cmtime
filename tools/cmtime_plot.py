@@ -24,7 +24,7 @@ STYLE = (("-", "o"), ("--", "s"), ("-.", "^"), (":", "D"), ("-", "x"), ("--", "v
 
 
 def draw(path, rows, horizontal, fixed, value, xvalues, stat):
-    scenario_keys = ("mgmt_proto", "scenario", "tp_aware", "segment_bytes")
+    scenario_keys = ("mgmt_proto", "scenario", "tp_aware", "segment_bytes", "seg_pre_jetty", "token_id_mode")
     scenarios = sorted({tuple(r[key] for key in scenario_keys) for r in rows})
     samples = {(tuple(r[key] for key in scenario_keys), r["role"], r["metric"], r[horizontal]): r[stat]
                for r in rows if stat in r}
@@ -73,7 +73,8 @@ def draw(path, rows, horizontal, fixed, value, xvalues, stat):
                     for metric in COLORS if metric in visible and metric != "slowest_batch_ready_us"]
     scenario_legend = [Line2D([], [], color="#404552", ls=STYLE[i % len(STYLE)][0],
                               marker=STYLE[i % len(STYLE)][1],
-                              label=f"{name[1]} ({name[0]}, tp_aware={name[2]}, seg={name[3]})")
+                              label=f"{name[1]} ({name[0]}, tp_aware={name[2]}, seg={name[3]}, "
+                                    f"per_jetty={name[4]}, token={name[5]})")
                        for i, name in enumerate(scenarios)]
     fig.suptitle(f"URMA connection latency · {xlabel[fixed]} = {value}", y=0.98, fontsize=15)
     fig.legend(handles=phase_legend, loc="upper center", bbox_to_anchor=(0.5, 0.933),

@@ -47,7 +47,7 @@ def object_fields(value, name, allowed):
 
 def read_config(path):
     raw = object_fields(json.loads(path.read_text(encoding="utf-8-sig")), "config",
-                        "server client mgmt_proto base_port base_jetty_id startup_timeout_s process_timeout_s cmtime_timeout_ms verify live_metrics tp_aware segment_bytes scenarios")
+                        "server client mgmt_proto base_port base_jetty_id startup_timeout_s process_timeout_s cmtime_timeout_ms verify live_metrics tp_aware segment_bytes seg_pre_jetty token_id_mode scenarios")
     protocol = raw.get("mgmt_proto", "tcp")
     if protocol not in ("tcp", "ub"):
         raise ValueError("mgmt_proto must be tcp or ub")
@@ -84,10 +84,15 @@ def read_config(path):
         ("segment_bytes", 0, 0, 2**32 - 1),
     ):
         cfg[name] = integer(raw.get(name, default), name, low, high)
-    for flag in ("verify", "live_metrics", "tp_aware"):
+    for flag in ("verify", "live_metrics", "tp_aware", "seg_pre_jetty"):
         cfg[flag] = raw.get(flag, False)
         if type(cfg[flag]) is not bool:
             raise ValueError(f"{flag} must be true or false")
+    cfg["token_id_mode"] = raw.get("token_id_mode", "table")
+    if cfg["token_id_mode"] not in ("table", "entry"):
+        raise ValueError("token_id_mode must be table or entry")
+    if not cfg["segment_bytes"] and (cfg["seg_pre_jetty"] or cfg["token_id_mode"] == "entry"):
+        raise ValueError("Segment layout and entry token mode require segment_bytes > 0")
     if cfg["startup_timeout_s"] * 1000 >= cfg["cmtime_timeout_ms"]:
         raise ValueError("startup_timeout_s must be shorter than the cmtime accept timeout")
     if cfg["process_timeout_s"] * 1000 <= cfg["cmtime_timeout_ms"]:
@@ -151,6 +156,8 @@ def schedule(cfg):
                    "process_pairs": pairs, "repeat": repeat, "first_port": port,
                    "mgmt_proto": cfg["mgmt_proto"], "first_jetty_id": jetty_id,
                    "tp_aware": cfg["tp_aware"], "segment_bytes": cfg["segment_bytes"],
+                   "seg_pre_jetty": int(cfg["seg_pre_jetty"]) if cfg["segment_bytes"] else 0,
+                   "token_id_mode": cfg["token_id_mode"] if cfg["segment_bytes"] else "none",
                    "verify": cfg["verify"], "live_metrics": cfg["live_metrics"]}
             port += pairs
             jetty_id += pairs
@@ -192,6 +199,9 @@ def test_command(cfg, role, job, index):
         argv.append("--tp-aware")
     if cfg["segment_bytes"]:
         argv += ["--segment-bytes", str(cfg["segment_bytes"])]
+        if cfg["seg_pre_jetty"]:
+            argv.append("--seg_pre_jetty")
+        argv += ["--token-id-mode", cfg["token_id_mode"]]
     return host_command(host, argv)
 
 

@@ -50,7 +50,7 @@ def benchmark_args(mode, server, timeout_ms, verify, segment_bytes):
         if bool(bind_if) == bool(bind_addr):
             raise ValueError("set exactly one of BIND_IF and BIND_ADDR")
         binding = ["-B", bind_if] if bind_if else ["-b", bind_addr]
-        mode_args = ["-R", "-Q", "-n", "1", "-P", "2", "-C", controller,
+        mode_args = ["-R", "-Q", "-n", str(number("CM_THREADS", 1, 1, 256)), "-P", "2", "-C", controller,
                      "-t", str(timeout_ms), *binding]
         if server:
             mode_args.append("-L")
@@ -65,6 +65,8 @@ def benchmark_args(mode, server, timeout_ms, verify, segment_bytes):
         sync_host = "" if server else required("SERVER_ADDR")
         if server:
             mode_args += ["-b", env("BIND_ADDR", "0.0.0.0") or "0.0.0.0"]
+        if segment_bytes and number("SEG_PRE_QP", 0, 0, 1):
+            mode_args.append("--seg-pre-qp")
     else:
         binary = repo / "build/urma_cmtime"
         port = number("EID_IDX", 0, 0, 4294967295)
@@ -74,6 +76,14 @@ def benchmark_args(mode, server, timeout_ms, verify, segment_bytes):
             mode_args.append("--verify")
         if number("TP_AWARE", 0, 0, 1):
             mode_args.append("--tp-aware")
+        if segment_bytes:
+            per_jetty = number("SEG_PRE_JETTY", 0, 0, 1)
+            token_mode = env("TOKEN_ID_MODE", "table")
+            if token_mode not in ("table", "entry"):
+                raise ValueError("TOKEN_ID_MODE must be table or entry")
+            if per_jetty:
+                mode_args.append("--seg_pre_jetty")
+            mode_args += ["--token-id-mode", token_mode]
         if mode == "urma-ub":
             mode_args += ["--mgmt-proto", "ub"]
             if env("MGMT_ADDR"):
@@ -229,6 +239,12 @@ def run_sweep(mode, role):
     verify = bool(number("VERIFY", 0, 0, 1)) if mode.startswith("urma") else False
     tp_aware = number("TP_AWARE", 0, 0, 1) if mode.startswith("urma") else 0
     segment_bytes = number("SEGMENT_BYTES", 0, 0, 4294967295) if mode != "rdma-cm" else 0
+    per_jetty = number("SEG_PRE_JETTY", 0, 0, 1) if mode.startswith("urma") and segment_bytes else 0
+    per_qp = number("SEG_PRE_QP", 0, 0, 1) if mode == "rdma-tcp" and segment_bytes else 0
+    cm_threads = number("CM_THREADS", 1, 1, 256) if mode == "rdma-cm" else 1
+    token_mode = env("TOKEN_ID_MODE", "table") if mode.startswith("urma") and segment_bytes else "none"
+    if token_mode not in ("none", "table", "entry"):
+        raise ValueError("TOKEN_ID_MODE must be table or entry")
     default_ms = number("TIMEOUT_S", 120, 1, 3600) * 1000 if mode == "rdma-tcp" else 120000
     timeout_ms = number("TIMEOUT_MS", default_ms, 1, 3600000)
     timeout = number("RUN_TIMEOUT_S", (timeout_ms + 999) // 1000 + 120, 1, 7200)
@@ -291,6 +307,12 @@ def run_sweep(mode, role):
         log("RESOURCES per_host: N business endpoints, N send queues, 1 shared receive queue, 1 shared completion queue")
         log(f"SETTLE={settle}s COOLDOWN={cooldown}s/{cooldown_every} VERIFY={int(verify)} SYNC_MODE={sync_mode}")
         log(f"TP_AWARE={tp_aware} SEGMENT_BYTES={segment_bytes}")
+        if mode.startswith("urma"):
+            log(f"SEG_PRE_JETTY={per_jetty} TOKEN_ID_MODE={token_mode}")
+        elif mode == "rdma-tcp":
+            log(f"SEG_PRE_QP={per_qp}")
+        else:
+            log(f"CM_THREADS={cm_threads}")
         if sync_mode == "off":
             sweep_rounds(log, None, None)
         else:
@@ -300,6 +322,12 @@ def run_sweep(mode, role):
                 with peer.makefile("rb") as reader:
                     plan = (f"plan v2 {mode} {first} {last} {repeat} {base_id} {int(verify)} "
                             f"{settle} {cooldown_every} {cooldown} {tp_aware} {segment_bytes}")
+                    if mode.startswith("urma") and segment_bytes:
+                        plan += f" {per_jetty} {token_mode}"
+                    elif mode == "rdma-tcp" and segment_bytes:
+                        plan += f" {per_qp}"
+                    elif mode == "rdma-cm":
+                        plan += f" {cm_threads}"
                     send(peer, plan)
                     expect(reader, plan)
                     sweep_rounds(log, peer, reader)

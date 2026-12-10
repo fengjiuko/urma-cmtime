@@ -7,7 +7,7 @@ import csv
 from pathlib import Path
 import sys
 
-from cmtime_report import distribution, phase_names
+from cmtime_report import distribution, phase_names, phase_count, segment_settings
 
 
 # A phase groups related work. A metric names one measured boundary within it.
@@ -38,6 +38,10 @@ METRICS = {
     "import_jetty": ("transport", "endpoint_import"),
     "bind_jetty": ("transport", "transport_bind"),
     "cm_connect": ("transport", "cm_connect"),
+    "cm_connect_call": ("transport", "cm_connect_call"),
+    "cm_accept_call": ("transport", "cm_accept_call"),
+    "cm_request_queue": ("scheduling", "cm_request_queue"),
+    "cm_response_queue": ("scheduling", "cm_response_queue"),
     "establish": ("transport", "establish"),
     "peer_ready": ("synchronization", "ready_sync"),
     "sync_bind_jetty": ("synchronization", "ready_sync"),
@@ -63,7 +67,8 @@ METRICS = {
     "destroy_id": ("teardown", "identity_destroy"),
 }
 CONFIG = ("stack", "mode", "role", "group", "connections", "tp_aware", "segment_bytes",
-          "shared_receive", "threads")
+          "shared_receive", "threads", "seg_pre_jetty", "token_id_mode")
+LEGACY_CONFIG = CONFIG[:-2]
 DETAIL = ("phase", "metric", "operation", "scope", "relation", "parent")
 EXPECTED = ("endpoint_create", "init_attr", "init_state", "rtr_attr", "rtr_state",
             "rts_attr", "rts_state", "memory_register", "memory_import", "endpoint_exchange",
@@ -83,7 +88,7 @@ def read_blocks(path):
             config = dict(field.split("=", 1) for field in fields[1:])
             if config.pop("version", None) != "1":
                 raise ValueError(f"{path}:{line_number} has an unsupported timing schema")
-            if set(config) != set(CONFIG):
+            if set(config) not in (set(CONFIG), set(LEGACY_CONFIG)):
                 raise ValueError(f"{path}:{line_number} has an invalid timing configuration")
             for name in ("connections", "tp_aware", "segment_bytes", "shared_receive", "threads"):
                 config[name] = int(config[name])
@@ -101,6 +106,15 @@ def read_blocks(path):
                 raise ValueError("tp_aware must be 0 or 1")
             if config["shared_receive"] not in (0, 1) or config["threads"] < 1:
                 raise ValueError("Invalid shared_receive/threads configuration")
+            if config["stack"] == "urma":
+                config.update(segment_settings(config))
+            else:
+                config["seg_pre_jetty"] = int(config.get("seg_pre_jetty", int(config["segment_bytes"] > 0)))
+                if config["seg_pre_jetty"] not in (0, 1) or (not config["segment_bytes"] and config["seg_pre_jetty"]):
+                    raise ValueError("Invalid RDMA segment layout")
+                if config.get("token_id_mode", "none") != "none":
+                    raise ValueError("RDMA does not use a URMA token allocation mode")
+                config["token_id_mode"] = "none"
             current = {"config": config, "samples": {}, "batch": {},
                        "source": str(path.resolve()), "line": line_number}
         elif fields[0] == "timing_end":
@@ -119,10 +133,10 @@ def read_blocks(path):
                 required_batches += ("sync_register_seg", "exchange_segments")
             if config["group"] in ("qp_conn", "rc_rtp"):
                 for name, samples in current["samples"].items():
-                    if len(samples) != config["connections"]:
+                    if len(samples) != phase_count(config, name, config["connections"]):
                         raise ValueError(f"{path}:{line_number} has an incomplete {name} series")
                 for name in required:
-                    if len(current["samples"].get(name, ())) != config["connections"]:
+                    if len(current["samples"].get(name, ())) != phase_count(config, name, config["connections"]):
                         raise ValueError(f"{path}:{line_number} has an incomplete {name} series")
                 for name in required_batches:
                     if name not in current["batch"]:
@@ -149,17 +163,23 @@ def describe(config, operation, scope):
     phase, metric = METRICS[operation]
     parent = "batch_ready"
     relation = "leaf"
+    if scope == "call" and phase_count(config, operation, 2) == 1:
+        scope = "batch_call"
     if phase == "teardown":
         parent = "none"
     if operation in ("batch_ready", "full_connect", "local_setup"):
         relation, parent = "inclusive", "none"
     if config["mode"] == "cm":
         if operation in ("resolve_addr", "resolve_route"):
-            scope, relation, parent = "async", "inclusive", "full_connect"
+            scope, relation, parent = "batch" if scope == "batch" else "async", "inclusive", "full_connect"
         elif operation in ("create_id", "bind_addr"):
             parent = "full_connect"
         elif operation == "cm_connect":
-            scope, relation, parent = "async", "inclusive", "none"
+            scope, relation, parent = "batch" if scope == "batch" else "async", "inclusive", "none"
+        elif operation in ("cm_connect_call", "cm_accept_call", "cm_request_queue", "cm_response_queue"):
+            parent = "cm_connect"
+            if operation.endswith("_queue"):
+                scope = "queue_wait"
         elif operation in ("rtr_qp_attr", "rtr_qp", "rts_qp_attr", "rts_qp", "establish"):
             parent = "cm_connect"
         elif config["role"] == "server" and operation in ("create_qp", "init_qp_attr", "init_qp"):
@@ -205,7 +225,8 @@ def normalize(blocks):
         row = {**dict(zip(CONFIG, config_key)), **dict(zip(DETAIL, detail_key))}
         present[config_key].add(row["metric"])
         summary.append({**row, "status": "measured", "runs": runs[config_key],
-                        **distribution(samples, 1000), "min_us": min(samples) / 1000,
+                        **distribution(samples, 1000), "avg_us": sum(samples) / len(samples) / 1000,
+                        "min_us": min(samples) / 1000,
                         "max_us": max(samples) / 1000})
     for config_key, count in sorted(runs.items()):
         config = dict(zip(CONFIG, config_key))
@@ -241,7 +262,7 @@ def main():
                   (*CONFIG, *DETAIL, "source", "block", "sample", "duration_ns"))
         write_csv(args.out / "summary.csv", summary,
                   (*CONFIG, *DETAIL, "status", "runs", "percentile_samples", "p50_us", "p99_us",
-                   "p99_tail_samples", "min_us", "max_us"))
+                   "p99_tail_samples", "avg_us", "min_us", "max_us"))
         print(f"{len(blocks)} blocks, {len(raw)} samples: {args.out}")
         return 0
     except (OSError, ValueError, KeyError) as exc:
