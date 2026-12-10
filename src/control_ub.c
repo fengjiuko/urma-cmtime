@@ -11,7 +11,7 @@
 #include <unistd.h>
 
 enum {
-    MESSAGE_SIZE = 4096,
+    MESSAGE_SIZE = CONTROL_UB_CHUNK_BYTES,
     SEND_SLOT = 0,
     FIRST_RECV_SLOT = 1,
     RECV_SLOTS = 2,

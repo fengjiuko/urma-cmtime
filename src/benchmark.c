@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 #include "benchmark.h"
 #include "control.h"
+#include "control_ub.h"
 #include "endpoint.h"
+#include "token_timing.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -562,6 +564,9 @@ static bool establish(struct control *control, struct endpoint *ep, struct conne
 
 bool run_round(struct control *control, struct endpoint *ep, uint32_t count, enum round_mode mode)
 {
+    if (!token_timing_phase(mode == ROUND_WARMUP ? "warmup" : mode == ROUND_VERIFY ? "verify" : "measure")) {
+        return false;
+    }
     bool live_metrics = mode == ROUND_MEASURE_LIVE;
     bool measured = mode == ROUND_MEASURE || live_metrics;
     struct connection *connections = calloc(count, sizeof(*connections));
@@ -632,6 +637,12 @@ bool run_round(struct control *control, struct endpoint *ep, uint32_t count, enu
         ok = control_phase(control, STAGE_DELETE, deleted) && released && ok;
 
         if (measured) {
+            printf("control_exchange_plan exchange_ids_bytes=%zu exchange_segments_bytes=%zu"
+                   " exchange_tps_bytes=%zu ub_chunk_bytes=%u request_reply_window=1\n",
+                   (size_t)count * sizeof(wire_id),
+                   ep->segment_bytes ? (size_t)segment_count(ep, count) * sizeof(wire_segment) : 0,
+                   ep->tp_aware ? (size_t)count * sizeof(wire_tp) : 0,
+                   control->protocol == CONTROL_UB ? CONTROL_UB_CHUNK_BYTES : 0);
             printf("timing_begin version=1 stack=urma mode=%s role=%s group=rc_rtp connections=%u"
                    " tp_aware=%u segment_bytes=%u shared_receive=1 threads=1"
                    " seg_pre_jetty=%u token_id_mode=%s\n",

@@ -1,1 +1,3 @@
 * text=auto eol=lf
+# Unified diffs preserve context prefixes and the original source whitespace.
+*.patch -whitespace

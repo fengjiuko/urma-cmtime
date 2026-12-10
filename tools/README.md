@@ -1,5 +1,9 @@
 # urma_cmtime 批量测试与时延分析
 
+token provider分段采集使用 cmtime_patch_udma.py、cmtime_token_run.sh 和
+cmtime_token_report.py。TCP/UB并发配置由 cmtime_control_matrix.py 生成，
+详细构建、加载与复测见 [Token分段定位与管理通道复测](../docs/token-profiling-and-control-retest.md)。
+
 每个场景运行 `connections × process_pairs × repeats` 的参数组合。`connections` 是每个进程在一批中创建的 Jetty 对数，`process_pairs` 是同一轮并行运行的服务端和客户端进程对数。因此 `connections=100`、`process_pairs=4` 的一轮会同时调度 4 对进程，共测 400 对 Jetty。每个 `urma_cmtime` 进程仍按自己的阶段顺序执行。
 
 ## 配置与运行

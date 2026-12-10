@@ -171,3 +171,6 @@ TP 是 URMA 的传输路径对象，Jetty 的通信端点职责与路径管理�
 三个程序的正式结果均提供 `timing_begin version=1` 结果块、逐次纳秒样本和整批窗口。
 统一 CSV 标明阶段、原始操作、单次/异步/整批范围和包含关系，按原始样本计算 p50/p99。
 具体起止点与命令见 [统一输出说明](tools/README.md)。
+
+token高时延的provider分段补丁、诊断wrapper、解析与TCP/UB并发复测步骤见
+[Token分段定位与管理通道复测](docs/token-profiling-and-control-retest.md)。

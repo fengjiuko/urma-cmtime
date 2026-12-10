@@ -3,6 +3,7 @@
 #include "control.h"
 #include "control_ub.h"
 #include "endpoint.h"
+#include "token_timing.h"
 
 #include <errno.h>
 #include <getopt.h>
@@ -269,6 +270,18 @@ int main(int argc, char **argv)
     }
 
     setvbuf(stdout, NULL, _IOLBF, 0);
+    if (!token_timing_phase("startup")) {
+        return EXIT_FAILURE;
+    }
+    printf("traffic_config management=%s business=urma_rc_rtp workload=connection_setup data_traffic=%s\n",
+           cfg.protocol == CONTROL_UB ? "ub" : "tcp", cfg.verify ? "post_timing_verify" : "none");
+    if (token_timing_enabled()) {
+        printf("token_timing_context version=1 pid=%ld role=%s mgmt_proto=%s connections=%u"
+               " segment_bytes=%u seg_pre_jetty=%u token_id_mode=%s tp_aware=%u\n",
+               (long)getpid(), cfg.server ? "server" : "client",
+               cfg.protocol == CONTROL_UB ? "ub" : "tcp", cfg.count, cfg.segment_bytes,
+               cfg.seg_pre_jetty, token_id_mode(cfg.segment_bytes, cfg.token_id_entry), cfg.tp_aware);
+    }
     struct control control = {
         .fd = -1, .server = cfg.server, .timeout_ms = cfg.timeout_ms, .protocol = cfg.protocol
     };
@@ -316,7 +329,9 @@ int main(int argc, char **argv)
         }
     }
 
+    bool phase_ok = token_timing_phase("shutdown");
     bool closed = endpoint_close(&ep);
+    ok = phase_ok && ok;
     ok = control_phase(&control, STAGE_SHUTDOWN, ok && closed);
     ok = control_close(&control) && ok;
     print_memory_samples("verify", &ep.memory);
