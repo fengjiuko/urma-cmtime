@@ -11,6 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+/* Optional symbol from instrumentation/urma_cp_token.patch. */
+extern void urma_cmtime_token_probe(uint64_t *sample) __attribute__((weak));
 
 enum step {
     CREATE_JETTY,
@@ -66,6 +68,7 @@ struct connection {
 };
 
 struct step_stats {
+    uint64_t *api_samples; /* Only for measured token allocations in a diagnostic run. */
     uint32_t succeeded;
     uint32_t failed;
     uint64_t min;
@@ -439,11 +442,23 @@ static bool run_step(struct endpoint *ep, struct connection *connections, uint32
             continue;
         }
 
+        if (stats->api_samples != NULL) {
+            stats->api_samples[i] = UINT64_MAX;
+            urma_cmtime_token_probe(&stats->api_samples[i]);
+        }
         errno = 0;
         uint64_t started = now_ns();
         urma_status_t status = run_operation(ep, &connections[i], step, segment_size);
         int operation_errno = errno;
         uint64_t elapsed = now_ns() - started;
+        if (stats->api_samples != NULL) {
+            urma_cmtime_token_probe(NULL);
+            if (status == URMA_SUCCESS && stats->api_samples[i] > elapsed) {
+                fprintf(stderr, "Missing or invalid liburma token timing at sample %u\n", i + 1);
+                ++stats->failed;
+                break;
+            }
+        }
         if (status == URMA_SUCCESS) {
             record_success(stats, elapsed);
             continue;
@@ -569,16 +584,22 @@ bool run_round(struct control *control, struct endpoint *ep, uint32_t count, enu
     }
     bool live_metrics = mode == ROUND_MEASURE_LIVE;
     bool measured = mode == ROUND_MEASURE || live_metrics;
+    const char *probe = getenv("URMA_API_TIMING");
+    bool trace_api = measured && probe != NULL && strcmp(probe, "1") == 0;
+    bool trace_valid = !trace_api || (ep->segment_bytes && urma_cmtime_token_probe != NULL);
+    if (!trace_valid) {
+        fprintf(stderr, "URMA_API_TIMING=1 requires segments and liburma built with urma_cp_token.patch\n");
+    }
     struct connection *connections = calloc(count, sizeof(*connections));
     /* Reuse scratch storage for ID, segment and TP exchanges. */
     wire_id *local = calloc(count, sizeof(wire_segment));
     wire_id *remote = calloc(count, sizeof(wire_segment));
     /* One series per phase, plus the sum of enabled setup calls per connection. */
-    uint64_t *samples = measured ? calloc((size_t)(STEP_COUNT + 1) * count, sizeof(*samples)) : NULL;
+    uint64_t *samples = measured ? calloc((size_t)(STEP_COUNT + 1 + trace_api) * count, sizeof(*samples)) : NULL;
     bool segment_fits = ep->seg_pre_jetty || ep->segment_bytes == 0 ||
                         count <= SIZE_MAX / ep->segment_bytes;
     bool allocated = segment_fits && connections != NULL && local != NULL && remote != NULL &&
-                     (!measured || samples != NULL);
+                     (!measured || samples != NULL) && trace_valid;
     if (!allocated) {
         fprintf(stderr, "Allocate benchmark state for %u connections failed\n", count);
     }
@@ -588,6 +609,9 @@ bool run_round(struct control *control, struct endpoint *ep, uint32_t count, enu
         if (measured) {
             for (enum step step = CREATE_JETTY; step < STEP_COUNT; ++step) {
                 stats[step].samples = samples + (size_t)step * count;
+            }
+            if (trace_api) {
+                stats[ALLOC_TOKEN_ID].api_samples = samples + (size_t)(STEP_COUNT + 1) * count;
             }
         }
         uint64_t exchange_ns = 0;
@@ -679,6 +703,10 @@ bool run_round(struct control *control, struct endpoint *ep, uint32_t count, enu
                     }
                 }
                 print_samples("local_setup", setup, count);
+            }
+            if (trace_api) {
+                print_samples("alloc_token_id_api", stats[ALLOC_TOKEN_ID].api_samples,
+                              stats[ALLOC_TOKEN_ID].succeeded);
             }
             for (enum step step = CREATE_JETTY; step < STEP_COUNT; ++step) {
                 print_samples(step_name[step], stats[step].samples, stats[step].succeeded);

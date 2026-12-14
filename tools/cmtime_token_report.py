@@ -29,6 +29,7 @@ def fields(line):
 
 def read_log(path,phase='measure',require_parent=False):
     contexts,records,summaries,outer={},{},{},defaultdict(list)
+    api=defaultdict(list)
     active_pid=None
     for line in path.read_text(encoding='utf-8-sig').splitlines():
         if line.startswith('token_timing_context '):
@@ -46,6 +47,8 @@ def read_log(path,phase='measure',require_parent=False):
             active_pid=pid
         elif line.startswith('stage_samples_ns alloc_token_id ') and active_pid is not None:
             outer[active_pid].extend(map(int,line.split()[2:]))
+        elif line.startswith('stage_samples_ns alloc_token_id_api ') and active_pid is not None:
+            api[active_pid].extend(map(int,line.split()[2:]))
         elif line.startswith('udma_token_timing '):
             row=fields(line)
             for name in NUMERIC:
@@ -90,13 +93,28 @@ def read_log(path,phase='measure',require_parent=False):
                 raise ValueError(f'{path}: provider token mode differs from benchmark configuration')
         if require_parent and pid in contexts and context['segment_bytes'] and not outer[pid]:
             raise ValueError(f'{path}: missing measured alloc_token_id parent samples')
-        if outer[pid]:
-            provider=sum(row['total_wall_ns'] for row in measured if row['status']=='ok')
-            if len(outer[pid])!=sum(row['status']=='ok' for row in measured) or min(outer[pid])<0 or sum(outer[pid])<provider:
+        if outer[pid] or api[pid]:
+            # run_step issues synchronous calls in index order. Match before
+            # aggregation so that an oversized sample cannot hide another.
+            successful=sorted((r for r in measured if r['status']=='ok'),key=lambda r:r['seq'])
+            provider=[row['total_wall_ns'] for row in successful]
+            if len({row['tid'] for row in successful})>1:
+                raise ValueError(f'{path}: cannot pair multiple provider threads with serial token samples')
+            if len(outer[pid])!=len(provider) or any(a<b for a,b in zip(outer[pid],provider)):
                 raise ValueError(f'{path}: parent token samples do not cover provider records')
+            if api[pid] and (len(api[pid])!=len(provider) or any(
+                    not a>=b>=c for a,b,c in zip(outer[pid],api[pid],provider))):
+                raise ValueError(f'{path}: token API samples are not nested between benchmark and provider')
+            for i,row in enumerate(successful):
+                row['outer_ns']=outer[pid][i]
+                row['outer_minus_provider_ns']=outer[pid][i]-provider[i]
+                if api[pid]:
+                    row['api_ns']=api[pid][i]
+                    row['outer_minus_api_ns']=outer[pid][i]-api[pid][i]
+                    row['api_minus_provider_ns']=api[pid][i]-provider[i]
             parent_checks.append({'source':str(path),'pid':pid,'outer_samples':len(outer[pid]),
-                                  'outer_sum_ns':sum(outer[pid]),'provider_sum_ns':provider,
-                                  'wrapper_and_trace_overhead_ns':sum(outer[pid])-provider})
+                                  'outer_sum_ns':sum(outer[pid]),'provider_sum_ns':sum(provider),
+                                  'wrapper_and_trace_overhead_ns':sum(outer[pid])-sum(provider)})
         for row in rows:
             if phase=='all' or row['phase']==phase:
                 selected.append({**{name:context[name] for name in AXES[:7]},**row,'source':str(path)})
@@ -151,7 +169,8 @@ def main():
             rows.extend(samples); parents.extend(checks)
         summary=summarize(rows)
         args.out.mkdir(parents=True,exist_ok=True)
-        write_csv(args.out/'token-samples.csv',rows,(*AXES,'source',*NUMERIC,'status'))
+        write_csv(args.out/'token-samples.csv',rows,(*AXES,'source',*NUMERIC,'status','outer_ns',
+                  'api_ns','outer_minus_api_ns','api_minus_provider_ns','outer_minus_provider_ns'))
         write_csv(args.out/'token-summary.csv',summary,(*AXES,'stage','processes','avg_wall_us','avg_thread_cpu_us',
                   'avg_wall_minus_cpu_us','sum_wall_us','percentile_samples','p50_us','p99_us','p99_tail_samples'))
         write_csv(args.out/'parent-checks.csv',parents,('source','pid','outer_samples','outer_sum_ns',

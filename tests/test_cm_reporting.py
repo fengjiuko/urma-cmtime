@@ -58,6 +58,26 @@ class CmReportingTest(unittest.TestCase):
         self.assertEqual(rows["cm_response_queue"]["scope"], "queue_wait")
         self.assertEqual(rows["cm_response_queue"]["parent"], "cm_connect")
 
+    def test_overlapping_full_connect_windows_are_not_amortized(self):
+        lines = ("stage_samples_ns full_connect 31000000 39000000\n"
+                 "stage_batch_ns full_connect 40000000\n")
+        block = self.read(trace().replace("timing_end", lines + "timing_end"))
+        _, summary = normalize(block)
+        rows = {(r["operation"], r["scope"]): r for r in summary if "operation" in r}
+        self.assertEqual(rows["full_connect", "async"]["avg_us"], 35000)
+        self.assertIsNone(rows["full_connect", "async"]["batch_amortized_us"])
+        self.assertEqual(rows["full_connect", "batch"]["avg_us"], 40000)
+        self.assertEqual(rows["full_connect", "batch"]["batch_amortized_us"], 20000)
+        self.assertEqual(rows["cm_connect", "batch"]["batch_amortized_us"], 17500)
+        self.assertIsNone(rows["cm_connect_call", "call"]["batch_amortized_us"])
+
+    def test_missing_batch_not_inferred_from_async_samples(self):
+        text = trace().replace("stage_batch_ns cm_connect 35000000", "")
+        _, summary = normalize(self.read(text))
+        rows = [r for r in summary if r.get("operation") == "cm_connect"]
+        self.assertEqual(len(rows), 1)
+        self.assertIsNone(rows[0]["batch_amortized_us"])
+
     def test_rdma_shared_and_legacy_mr_layouts(self):
         for layout in (0, 1, None):
             with self.subTest(layout=layout):

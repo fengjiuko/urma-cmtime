@@ -20,7 +20,7 @@ SEGMENT_SETUP = ("alloc_seg_buffer", "init_seg_buffer", "alloc_token_id", "regis
 SEGMENT_TEARDOWN = ("unimport_seg", "unregister_seg", "free_token_id", "free_seg_buffer")
 OPTIONAL_PHASES = (*SEGMENT_SETUP, *SEGMENT_TEARDOWN, "get_tp")
 LOCAL_SETUP = "local_setup"
-SAMPLE_PHASES = (*PHASES, *OPTIONAL_PHASES, LOCAL_SETUP)
+SAMPLE_PHASES = (*PHASES, *OPTIONAL_PHASES, LOCAL_SETUP, "alloc_token_id_api")
 MEMORY_SCOPES = ("ub_control", "verify")
 MEMORY_PHASES = ("buffer_alloc", "buffer_init", "segment_register", "segment_unregister", "buffer_free")
 COUNTS = ("ok", "failed", "skipped")
@@ -47,7 +47,8 @@ def segment_settings(settings):
 
 
 def phase_count(result, phase, count):
-    if phase in (*SEGMENT_SETUP, *SEGMENT_TEARDOWN, "register_mr", "deregister_mr") and not result["seg_pre_jetty"]:
+    if phase in (*SEGMENT_SETUP, *SEGMENT_TEARDOWN, "register_mr", "deregister_mr",
+                 "alloc_token_id_api", "alloc_token_id_gap") and not result["seg_pre_jetty"]:
         return 1 if count else 0
     return count
 
@@ -183,6 +184,12 @@ def validate(result, count, verify, mgmt_proto=None):
         elif any(stage[key] is None for key in TIMES):
             errors.append(f"Incomplete timing for {phase}")
     if result["has_sample_stats"] or result["samples"]:
+        if "alloc_token_id_api" in result["samples"]:
+            inner = result["samples"]["alloc_token_id_api"]
+            outer = result["samples"].get("alloc_token_id", [])
+            if not result["segment_bytes"] or len(inner) != len(outer) or any(
+                    a < b for a, b in zip(outer, inner)):
+                errors.append("Invalid token API timing pairs")
         for phase in (*required, LOCAL_SETUP):
             if len(result["samples"].get(phase, ())) != phase_count(result, phase, count):
                 errors.append(f"Incomplete sample series for {phase}")

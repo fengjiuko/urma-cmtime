@@ -27,6 +27,8 @@ METRICS = {
     "alloc_seg_buffer": ("memory", "buffer_alloc"),
     "init_seg_buffer": ("memory", "buffer_init"),
     "alloc_token_id": ("memory", "token_alloc"),
+    "alloc_token_id_api": ("memory", "token_api"),
+    "alloc_token_id_gap": ("memory", "token_boundary_gap"),
     "register_seg": ("memory", "memory_register"),
     "register_mr": ("memory", "memory_register"),
     "import_seg": ("memory", "memory_import"),
@@ -127,6 +129,13 @@ def read_blocks(path):
             if config["stack"] == "urma":
                 setup, teardown = phase_names(config)
                 required = (*setup, *teardown, "local_setup")
+                samples = current["samples"]
+                if "alloc_token_id_api" in samples:
+                    outer = samples.get("alloc_token_id", [])
+                    inner = samples["alloc_token_id_api"]
+                    if not config["segment_bytes"] or len(outer) != len(inner) or any(
+                            a < b for a, b in zip(outer, inner)):
+                        raise ValueError(f"{path}:{line_number} invalid token API timing pairs")
             elif config["mode"] == "tcp" and config["segment_bytes"]:
                 required += ("alloc_seg_buffer", "init_seg_buffer", "register_mr",
                              "deregister_mr", "free_seg_buffer")
@@ -146,6 +155,9 @@ def read_blocks(path):
         elif current is not None and fields[0] in ("stage_samples_ns", "stage_batch_ns"):
             if len(fields) < 3 or fields[1] not in METRICS:
                 raise ValueError(f"{path}:{line_number} has an unknown timing metric")
+            if fields[1] == "alloc_token_id_gap" or (fields[1] == "alloc_token_id_api" and
+                    (current["config"]["stack"] != "urma" or fields[0] != "stage_samples_ns")):
+                raise ValueError(f"{path}:{line_number} invalid token diagnostic metric")
             values = [int(value) for value in fields[2:]]
             if any(value < 0 for value in values):
                 raise ValueError(f"{path}:{line_number} has a negative duration")
@@ -169,8 +181,14 @@ def describe(config, operation, scope):
         parent = "none"
     if operation in ("batch_ready", "full_connect", "local_setup"):
         relation, parent = "inclusive", "none"
+    if operation in ("alloc_token_id_api", "alloc_token_id_gap"):
+        parent = "alloc_token_id"
+        if operation == "alloc_token_id_gap":
+            relation = "derived"
     if config["mode"] == "cm":
-        if operation in ("resolve_addr", "resolve_route"):
+        if operation == "full_connect" and scope != "batch":
+            scope = "async"
+        elif operation in ("resolve_addr", "resolve_route"):
             scope, relation, parent = "batch" if scope == "batch" else "async", "inclusive", "full_connect"
         elif operation in ("create_id", "bind_addr"):
             parent = "full_connect"
@@ -205,11 +223,18 @@ def normalize(blocks):
     raw = []
     groups = defaultdict(list)
     runs = defaultdict(int)
+    profiled = {}
     for block_number, block in enumerate(blocks, 1):
         config = block["config"]
         config_key = tuple(config[name] for name in CONFIG)
         runs[config_key] += 1
-        for kind, series in (("call", block["samples"]), ("batch", block["batch"])):
+        samples = dict(block["samples"])
+        inner = samples.get("alloc_token_id_api")
+        if profiled.setdefault(config_key, inner is not None) != (inner is not None):
+            raise ValueError("Keep token API diagnostics and uninstrumented runs separate")
+        if inner is not None:
+            samples["alloc_token_id_gap"] = [a - b for a, b in zip(samples["alloc_token_id"], inner)]
+        for kind, series in (("call", samples), ("batch", block["batch"])):
             for operation, values in series.items():
                 details = describe(config, operation, kind)
                 if kind == "batch":
@@ -224,8 +249,11 @@ def normalize(blocks):
         config_key, detail_key = key[:len(CONFIG)], key[len(CONFIG):]
         row = {**dict(zip(CONFIG, config_key)), **dict(zip(DETAIL, detail_key))}
         present[config_key].add(row["metric"])
+        mean = sum(samples) / len(samples) / 1000
+        # Upstream avg/iter (now avg/conn) divides the batch wall time only.
+        amortized = mean / row["connections"] if row["scope"] == "batch" and row["connections"] else None
         summary.append({**row, "status": "measured", "runs": runs[config_key],
-                        **distribution(samples, 1000), "avg_us": sum(samples) / len(samples) / 1000,
+                        **distribution(samples, 1000), "avg_us": mean, "batch_amortized_us": amortized,
                         "min_us": min(samples) / 1000,
                         "max_us": max(samples) / 1000})
     for config_key, count in sorted(runs.items()):
@@ -262,7 +290,7 @@ def main():
                   (*CONFIG, *DETAIL, "source", "block", "sample", "duration_ns"))
         write_csv(args.out / "summary.csv", summary,
                   (*CONFIG, *DETAIL, "status", "runs", "percentile_samples", "p50_us", "p99_us",
-                   "p99_tail_samples", "avg_us", "min_us", "max_us"))
+                   "p99_tail_samples", "avg_us", "min_us", "max_us", "batch_amortized_us"))
         print(f"{len(blocks)} blocks, {len(raw)} samples: {args.out}")
         return 0
     except (OSError, ValueError, KeyError) as exc:

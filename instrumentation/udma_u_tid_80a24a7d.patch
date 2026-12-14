@@ -1,0 +1,73 @@
+--- a/src/urma/hw/udma/udma_u_tid.c
++++ b/src/urma/hw/udma/udma_u_tid.c
+@@ -9,15 +9,19 @@
+ 
+ #include <ummu_api.h>
+ #include "udma_u_tid.h"
++#include "udma_token_timing.h"
+ 
+ static int udma_exec_alloc_tid_cmd(urma_context_t *ctx, uint32_t tid,
+-				   urma_token_id_t *keyid)
++				   urma_token_id_t *keyid, struct udma_tt_scope *trace)
+ {
+ 	urma_cmd_udrv_priv_t udata = {};
+ 	int ret;
+ 
+ 	udma_u_set_udata(&udata, &tid, sizeof(tid), NULL, 0);
++	udma_tt_start(trace, UDMA_TT_CMD);
+ 	ret = urma_cmd_alloc_token_id(ctx, keyid, &udata);
++	trace->row.cmd_rc = ret;
++	udma_tt_stop(trace, UDMA_TT_CMD);
+ 	if (ret)
+ 		UDMA_LOG_ERR_RL("URMA command alloc TID failed, ret = %d.\n", ret);
+ 
+@@ -26,19 +30,26 @@
+ 
+ static urma_token_id_t *udma_u_alloc_tid_common(urma_context_t *ctx, enum ummu_mapt_mode mapt_mode)
+ {
++	struct udma_tt_scope trace = udma_tt_begin(mapt_mode == MAPT_MODE_TABLE);
+ 	struct ummu_tid_attr tid_attr = {.mode = mapt_mode};
+ 	struct udma_u_tid *udma_tid;
+ 	int free_ret, ret;
+ 	uint32_t tid;
+ 
++	udma_tt_start(&trace, UDMA_TT_CALLOC);
+ 	udma_tid = (struct udma_u_tid *)calloc(1, sizeof(*udma_tid));
++	udma_tt_stop(&trace, UDMA_TT_CALLOC);
+ 	if (udma_tid == NULL) {
+ 		UDMA_LOG_ERR_RL("allocate UDMA TID failed.\n");
+ 		errno = ENOMEM;
++		udma_tt_finish(&trace, false);
+ 		return NULL;
+ 	}
+ 
++	udma_tt_start(&trace, UDMA_TT_UMMU);
+ 	ret = ummu_allocate_tid(&tid_attr, &tid);
++	trace.row.ummu_rc = ret;
++	udma_tt_stop(&trace, UDMA_TT_UMMU);
+ 	if (ret != 0) {
+ 		UDMA_LOG_ERR_RL("UMMU allocate TID failed, ret = %d.\n", ret);
+ 		goto err_ummu_alloc_tid;
+@@ -52,12 +63,13 @@
+ 
+ 	udma_tid->tid = tid;
+ 	udma_tid->base.token_id = tid << UDMA_TID_SHIFT;
+-	ret = udma_exec_alloc_tid_cmd(ctx, udma_tid->base.token_id, &udma_tid->base);
++	ret = udma_exec_alloc_tid_cmd(ctx, udma_tid->base.token_id, &udma_tid->base, &trace);
+ 	if (ret != 0)
+ 		goto err_cmd_alloc_key_id;
+ 
+ 	udma_tid->base.urma_ctx = ctx;
+ 
++	udma_tt_finish(&trace, true);
+ 	return &udma_tid->base;
+ 
+ err_cmd_alloc_key_id:
+@@ -67,6 +79,7 @@
+ err_ummu_alloc_tid:
+ 	free(udma_tid);
+ 	errno = ret;
++	udma_tt_finish(&trace, false);
+ 
+ 	return NULL;
+ }

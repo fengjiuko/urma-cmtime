@@ -42,6 +42,21 @@ class TokenReportTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'patched UDMA'):
             self.read(fixture().splitlines()[0])
 
+    def test_api_is_nested_per_sample(self):
+        text=fixture().replace('stage_samples_ns alloc_token_id 8501000',
+            'stage_samples_ns alloc_token_id 8501000\nstage_samples_ns alloc_token_id_api 8500900')
+        rows,_=self.read(text,require_parent=True)
+        self.assertEqual(rows[0]['outer_minus_api_ns'],100)
+        self.assertEqual(rows[0]['api_minus_provider_ns'],900)
+        with self.assertRaisesRegex(ValueError,'not nested'):
+            self.read(text.replace('8500900','8499999'))
+
+    def test_equal_sums_cannot_mask_non_nested_records(self):
+        text=fixture().replace('seg_pre_jetty=0','seg_pre_jetty=1').replace('connections=100','connections=2')
+        text=text.replace('8501000','8499000 8501000').replace('phase=warmup','phase=measure')
+        with self.assertRaisesRegex(ValueError,'do not cover'):
+            self.read(text,require_parent=True)
+
     def test_measured_count_must_match_layout(self):
         with self.assertRaisesRegex(ValueError,'differs from 100'):
             self.read(fixture().replace('seg_pre_jetty=0','seg_pre_jetty=1'))

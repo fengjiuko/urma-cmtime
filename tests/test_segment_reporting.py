@@ -88,6 +88,20 @@ class SegmentReportingTest(unittest.TestCase):
             self.assertEqual(phase_count({"seg_pre_jetty": 0}, phase, 130), 1)
         self.assertEqual(phase_count({"seg_pre_jetty": 0}, "local_setup", 130), 130)
 
+    def test_paired_api_gap_preserves_order_and_cardinality(self):
+        for layout in (0, 1):
+            inner = "900 800 700 600" if layout else "900"
+            text = measurement(layout, "table").replace(
+                "timing_end", f"stage_samples_ns alloc_token_id_api {inner}\ntiming_end")
+            self.assertEqual(validate(parse_output(text), 4, False), [])
+            raw, _ = normalize(self.read(text))
+            gaps = [r["duration_ns"] for r in raw if r["operation"] == "alloc_token_id_gap"]
+            self.assertEqual(gaps, [100, 200, 300, 400] if layout else [100])
+            with self.assertRaisesRegex(ValueError, "separate"):
+                normalize(self.read(text) + self.read(measurement(layout, "table")))
+            with self.assertRaisesRegex(ValueError, "timing pairs"):
+                self.read(text.replace("alloc_token_id_api 900", "alloc_token_id_api 1001"))
+
     def test_invalid_layout_or_token_mode_is_rejected(self):
         for settings in (
             {"segment_bytes": 0, "seg_pre_jetty": 1, "token_id_mode": "none"},

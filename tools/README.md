@@ -171,3 +171,8 @@ CM 的 `CM_THREADS` 默认 1，可设置 4 做排队对照，轮次握手会核�
 CM 增加 connect/accept 调用和 request/response 应用工作队列等待样本。
 统一 CSV 增加 avg_us，同名 CM 的 scope=async 与 scope=batch 分组保存。
 scope=batch_call 表示共享资源的一次调用，queue_wait 表示应用工作队列等待。
+
+2026-12-14 的[建链计时核查与复测方法](../docs/cmtime-latency-audit-20261214.md)给出了上游 PR 对照和 UMDK 探针部署方法。
+summary.csv 的 batch_amortized_us 仅对 batch 行计算，公式为 avg_us / connections。
+CM 的 full_connect 和 cm_connect 均区分 async 与 batch。
+开启 URMA_API_TIMING=1 并加载诊断版 liburma 后，可查看 alloc_token_id_api 及逐次外内差值 alloc_token_id_gap。

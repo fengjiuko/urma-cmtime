@@ -1,0 +1,60 @@
+--- a/src/urma/lib/urma/core/urma_cp_api.c
++++ b/src/urma/lib/urma/core/urma_cp_api.c
+@@ -13,4 +13,5 @@
+ #include <stdint.h>
+ #include <sys/eventfd.h>
++#include <time.h>
+ 
+ #include "ub_list.h"
+@@ -2919,6 +2920,26 @@
+ }
+ 
++/* Diagnostic build only. The benchmark arms and clears this thread's slot
++ * outside its outer timer. No allocation, environment lookup or I/O here. */
++static __thread uint64_t *cmtime_token_sample;
++
++void urma_cmtime_token_probe(uint64_t *sample)
++{
++    cmtime_token_sample = sample;
++}
++
++static inline uint64_t cmtime_token_ns(void)
++{
++    struct timespec ts;
++    int saved = errno;
++    int rc = clock_gettime(CLOCK_MONOTONIC, &ts);
++    errno = saved;
++    return rc == 0 ? (uint64_t)ts.tv_sec * UINT64_C(1000000000) + ts.tv_nsec : UINT64_MAX;
++}
++
+ urma_token_id_t *urma_alloc_token_id(urma_context_t *ctx)
+ {
++    uint64_t *sample = cmtime_token_sample;
++    uint64_t start = sample != NULL ? cmtime_token_ns() : 0;
+     if (ctx == NULL) {
+         URMA_LOG_ERR("Invalid parameter.\n");
+@@ -2938,4 +2959,8 @@
+             ctx->dev->name, ctx->eid_index);
+     }
++    if (sample != NULL) {
++        uint64_t end = cmtime_token_ns();
++        *sample = start != UINT64_MAX && end >= start && end != UINT64_MAX ? end - start : UINT64_MAX;
++    }
+     return token_id;
+ }
+@@ -2943,4 +2968,6 @@
+ urma_token_id_t *urma_alloc_token_id_ex(urma_context_t *ctx, urma_token_id_flag_t flag)
+ {
++    uint64_t *sample = cmtime_token_sample;
++    uint64_t start = sample != NULL ? cmtime_token_ns() : 0;
+     if (ctx == NULL) {
+         URMA_LOG_ERR("Invalid parameter.\n");
+@@ -2962,4 +2989,8 @@
+     if (token_id != NULL) {
+         atomic_fetch_add(&token_id->urma_ctx->ref.atomic_cnt, 1);
++    }
++    if (sample != NULL) {
++        uint64_t end = cmtime_token_ns();
++        *sample = start != UINT64_MAX && end >= start && end != UINT64_MAX ? end - start : UINT64_MAX;
+     }
+     return token_id;
