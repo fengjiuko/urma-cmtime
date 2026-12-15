@@ -12,6 +12,8 @@ import statistics
 import sys
 from collections import defaultdict
 
+from cmtime_matrix import case_name, write_pairs
+
 ROLES = ("server", "client")
 SETUP = ("create_jetty", "import_jetty", "bind_jetty")
 TEARDOWN = ("unbind_jetty", "unimport_jetty", "delete_jetty")
@@ -29,10 +31,53 @@ PERCENTILES = ("percentile_samples", "p50_us", "p99_us", "p99_tail_samples")
 SCALARS = {"endpoint_setup_us": "endpoint_setup_us", "exchange_ids_us": "exchange_ids_us",
            "batch_ready_us": "batch_ready_us", "connections/s": "connections_per_s"}
 AXES = ("mgmt_proto", "scenario", "connections", "process_pairs", "tp_aware", "segment_bytes",
-        "seg_pre_jetty", "token_id_mode")
+        "seg_pre_jetty", "token_id_mode", "compact_sync", "cold_start")
 BATCH_PHASES = ("exchange_segments", "exchange_tps", "sync_create", "sync_register_seg",
                 "sync_import_seg", "sync_get_tp", "sync_import_jetty", "sync_bind_jetty")
 TRACE_BATCH_PHASES = ("exchange_ids", "batch_ready")
+WINDOWS = ("create_path", "segment_path", "tp_path", "tp_pre_confirm",
+           "jetty_local", "segment_local", "setup_local")
+
+
+def validate_windows(config, samples, batch, version):
+    expected = {"sync_create", "sync_import_jetty", "sync_bind_jetty"}
+    if config["tp_aware"]:
+        expected.update(("sync_get_tp", "exchange_tps"))
+    if config["segment_bytes"]:
+        expected.update(("sync_register_seg", "sync_import_seg", "exchange_segments"))
+    if version:
+        expected.update(TRACE_BATCH_PHASES)
+    else:
+        expected.update(set(batch) & set(TRACE_BATCH_PHASES))
+    if version == 2:
+        expected.update(WINDOWS)
+        if config["compact_sync"]:
+            expected.difference_update(("sync_get_tp", "sync_register_seg"))
+        if config["cold_start"]:
+            expected.add("startup_to_ready")
+    if set(batch) != expected:
+        raise ValueError(f"Batch timings do not match TP/segment settings: {sorted(set(batch) ^ expected)}")
+    if version != 2:
+        return
+    if batch.get("startup_to_ready", batch["batch_ready"]) < batch["batch_ready"]:
+        raise ValueError("startup_to_ready shorter than batch_ready")
+    if batch["batch_ready"] != sum(batch[k] for k in ("create_path", "segment_path", "exchange_ids", "tp_path")):
+        raise ValueError("batch_ready does not match its four adjacent windows")
+    if batch["tp_path"] != batch["tp_pre_confirm"] + batch["sync_bind_jetty"]:
+        raise ValueError("tp_path does not match the final confirmation boundary")
+    if not config["segment_bytes"] and batch["segment_path"]:
+        raise ValueError("Disabled segment_path must be zero")
+    jetty = sum(sum(samples.get(k, ())) for k in (*SETUP, "get_tp"))
+    segment = sum(sum(samples.get(k, ())) for k in SEGMENT_SETUP)
+    if (batch["jetty_local"], batch["segment_local"], batch["setup_local"]) != (jetty, segment, jetty + segment):
+        raise ValueError("Local batch sums differ from raw calls")
+    create = sum(samples["create_jetty"])
+    seg_control = sum(batch.get(k, 0) for k in ("sync_register_seg", "exchange_segments", "sync_import_seg"))
+    tp_control = sum(batch.get(k, 0) for k in ("sync_get_tp", "exchange_tps", "sync_import_jetty"))
+    if (batch["create_path"] < create + batch["sync_create"] or
+            batch["segment_path"] < segment + seg_control or
+            batch["tp_pre_confirm"] < jetty - create + tp_control):
+        raise ValueError("A path is shorter than its disjoint child operations")
 
 
 def segment_settings(settings):
@@ -86,7 +131,8 @@ def measurement(token):
 def parse_output(text):
     result = {"phases": {}, "samples": {}, "memory": {}, "has_sample_stats": False, "verified": False,
               "connections": None, "errors": [], "tp_aware": False, "segment_bytes": 0, "batches": {},
-              "detailed": False, "seg_pre_jetty": 0, "token_id_mode": "none"}
+              "version": 0, "ended": False, "detailed": False, "seg_pre_jetty": 0, "token_id_mode": "none"}
+    result.update(compact_sync=0, cold_start=0)
     config_seen = False
     for line in text.splitlines():
         fields = line.split()
@@ -102,6 +148,24 @@ def parse_output(text):
                     raise ValueError(f"Invalid counts in {key} row")
                 times = [measurement(field) for field in fields[4:]]
                 result["phases"][key] = dict(zip(COUNTS + TIMES, counts + times))
+            elif key == "timing_begin":
+                header = dict(field.split("=", 1) for field in fields[1:])
+                if result["version"] or header.get("version") not in ("1", "2"):
+                    raise ValueError("Unexpected timing header")
+                result["version"] = int(header["version"])
+                result["header"] = header
+                if result["version"] == 2:
+                    for key in ("compact_sync", "cold_start"):
+                        if header.get(key) not in ("0", "1"):
+                            raise ValueError(f"Invalid {key} setting")
+                        result[key] = int(header[key])
+            elif key == "timing_end":
+                if result["ended"] or not result["version"] or fields[1:] != ["status=ok"]:
+                    raise ValueError("Failed or unmatched timing block")
+                result["ended"] = True
+            elif key == "verification_passed":
+                result["verification"] = dict(field.split("=", 1) for field in fields[1:])
+                result["verified"] = True
             elif key == "stage_samples_ns":
                 if len(fields) < 3 or fields[1] not in SAMPLE_PHASES:
                     raise ValueError("Malformed stage_samples_ns row")
@@ -126,7 +190,7 @@ def parse_output(text):
                 result["detailed"] = True
                 config_seen = True
             elif key == "stage_batch_ns":
-                if (len(fields) != 3 or fields[1] not in (*BATCH_PHASES, *TRACE_BATCH_PHASES) or
+                if (len(fields) != 3 or fields[1] not in (*BATCH_PHASES, *TRACE_BATCH_PHASES, *WINDOWS, "startup_to_ready") or
                         fields[1] in result["batches"]):
                     raise ValueError("Malformed or duplicate stage_batch_ns")
                 duration = int(fields[2])
@@ -164,16 +228,35 @@ def validate(result, count, verify, mgmt_proto=None):
         errors.append("Measuring connection count is missing or mismatched")
     setup, teardown = phase_names(result)
     required = (*setup, *teardown)
+    if set(result["samples"]) - {*required, LOCAL_SETUP, "alloc_token_id_api"}:
+        errors.append("Unexpected URMA call for TP/segment settings")
     if set(result["phases"]) - set(required):
         errors.append("Stage rows do not match TP/segment settings")
+    if result["version"] and not result["detailed"]:
+        errors.append("Missing benchmark_config")
     if result["detailed"]:
-        batch = {"sync_create", "sync_import_jetty", "sync_bind_jetty"}
-        if result["tp_aware"]:
-            batch |= {"sync_get_tp", "exchange_tps"}
-        if result["segment_bytes"]:
-            batch |= {"sync_register_seg", "sync_import_seg", "exchange_segments"}
-        if set(result["batches"]) - set(TRACE_BATCH_PHASES) != batch:
-            errors.append("Batch timings do not match TP/segment settings")
+        if result["version"] and not result["ended"]:
+            errors.append("Incomplete timing block")
+        if result["version"] == 2:
+            header = result["header"]
+            keys = ("tp_aware", "segment_bytes", "seg_pre_jetty", "connections")
+            if (any(header.get(k) != str(int(result[k])) for k in keys if result.get(k) is not None)
+                    or header.get("token_id_mode") != result["token_id_mode"]
+                    or header.get("stack") != "urma" or header.get("verify") != str(int(verify))
+                    or (mgmt_proto and header.get("mode") != mgmt_proto)):
+                errors.append("Timing header and run settings disagree")
+            if header.get("live_metrics") not in ("0", "1") or header.get("role") not in ROLES:
+                errors.append("Invalid timing flags or role")
+            if verify and result.get("verification") != {
+                    "method": "read" if result["segment_bytes"] else "send_recv", "connections": str(count)}:
+                errors.append("Measured batch verification incomplete")
+            for key in TRACE_BATCH_PHASES:
+                if result["batches"].get(key, -1) / 1000 != result.get(key + "_us"):
+                    errors.append(f"Inconsistent {key} scalar")
+        try:
+            validate_windows(result, result["samples"], result["batches"], result["version"])
+        except (ValueError, KeyError) as exc:
+            errors.append(str(exc))
         if not result["samples"]:
             errors.append("Detailed measurement is missing raw samples")
     for phase in required:
@@ -274,7 +357,8 @@ def transcript_round(path, name):
     for i, (mark, role) in enumerate(zip(starts, roles)):
         block = text[mark.start():starts[i+1].start() if i+1 < len(starts) else len(text)]
         parsed = parse_output(block)
-        configs.add((parsed["tp_aware"], parsed["segment_bytes"], parsed["seg_pre_jetty"], parsed["token_id_mode"]))
+        configs.add(tuple(parsed[k] for k in ("tp_aware", "segment_bytes", "seg_pre_jetty", "token_id_mode",
+                                             "compact_sync", "cold_start")))
         counts.add(parsed["connections"])
         verify |= parsed["verified"]
         fields = mark[0].split()
@@ -286,13 +370,14 @@ def transcript_round(path, name):
         raise ValueError("Transcript connection count is missing or differs between roles")
     if len(configs) != 1:
         raise ValueError("Transcript peers must use the same TP and segment settings")
-    tp_aware, segment_bytes, seg_pre_jetty, token_id_mode = configs.pop()
+    tp_aware, segment_bytes, seg_pre_jetty, token_id_mode, compact, cold = configs.pop()
     return {"source": str(path), "round": 1, "scenario": name, "connections": counts.pop(),
             "mgmt_proto": protocol,
             "tp_aware": tp_aware, "segment_bytes": segment_bytes,
             "seg_pre_jetty": seg_pre_jetty, "token_id_mode": token_id_mode,
             "process_pairs": 1, "repeat": 1, "verify": verify, "error": None,
-            "transcript": True, "processes": processes}
+            "live_metrics": parsed.get("header", {}).get("live_metrics") == "1",
+            "compact_sync": compact, "cold_start": cold, "transcript": True, "processes": processes}
 
 
 def evaluate(job):
@@ -309,6 +394,15 @@ def evaluate(job):
             problems.append("TP/segment settings differ from the scheduled configuration")
         if any(result[key] != job[key] for key in ("seg_pre_jetty", "token_id_mode")):
             problems.append("Segment layout/token mode differs from the scheduled configuration")
+        if result["version"] == 2:
+            header = result["header"]
+            if any(result[k] != job.get(k, False) for k in ("compact_sync", "cold_start")):
+                problems.append("Sync or warmup mode differs from schedule")
+            if (header.get("role") != process["role"] or
+                    header.get("live_metrics") != str(int(job.get("live_metrics", False)))):
+                problems.append("Timing role or live output differs from schedule")
+        elif job.get("tp_matrix"):
+            problems.append("TP matrix requires timing version 2")
         key = process["role"], process["pair"]
         if key in seen or key not in expected:
             problems.append("Unexpected or duplicate process")
@@ -319,6 +413,8 @@ def evaluate(job):
             problems.append(process["error"])
         errors.extend(f"{key[0]}-{key[1]}: {problem}" for problem in problems)
         processes.append((process, result, problems))
+    if len({r["version"] for _, r, _ in processes}) > 1:
+        errors.append("Mixed timing versions in one round")
     if expected - seen:
         errors.append("Missing process records")
     return processes, errors
@@ -331,8 +427,9 @@ def summarize(jobs):
     memory_rows = []
     grouped = defaultdict(list)
     planned = defaultdict(int)
+    profiles = {}
     for job in jobs:
-        job = {"tp_aware": False, "segment_bytes": 0, **job}
+        job = {"tp_aware": False, "segment_bytes": 0, "compact_sync": 0, "cold_start": 0, **job}
         job.update(segment_settings(job))
         evaluated, errors = evaluate(job)
         axes = tuple(job[key] for key in AXES)
@@ -347,6 +444,7 @@ def summarize(jobs):
                       "jetty_id": process.get("jetty_id"),
                       "exit_code": process["exit_code"], "log": process["log"], "valid_round": valid}
             process_rows.append({**record, **{key: result.get(key) for key in SCALARS.values()},
+                                 **{k + "_ns": result["batches"].get(k) for k in (*TRACE_BATCH_PHASES, *WINDOWS, "startup_to_ready")},
                                  "verified": result["verified"], "error": " | ".join(problems)})
             for phase, stage in result["phases"].items():
                 raw = result["samples"].get(phase, ())
@@ -362,6 +460,10 @@ def summarize(jobs):
             for (scope, phase), sample in result["memory"].items():
                 memory_rows.append({**record, "scope": scope, "phase": phase, **sample})
             if valid:
+                profile = (result["version"], result["header"].get("live_metrics") if result["version"] else None,
+                           "alloc_token_id_api" in result["samples"], job["verify"])
+                if profiles.setdefault(axes, profile) != profile:
+                    raise ValueError("Separate different timing versions, live output, verification and token probes")
                 ready[role].append(result)
         for role, samples in ready.items():
             grouped[(*axes, role)].append(samples)
@@ -402,12 +504,14 @@ def summarize(jobs):
                 samples = [item[metric] for item in processes]
             summary.append({**info, "metric": metric, "avg_us": statistics.fmean(samples),
                             "scope": "batch",
+                            "batch_amortized_us": statistics.fmean(samples) / ident["connections"],
                             "min_us": min(samples), "max_us": max(samples), **distribution(samples)})
-        for metric in BATCH_PHASES:
+        for metric in (*BATCH_PHASES, *WINDOWS, "startup_to_ready"):
             samples = [item["batches"][metric] for item in processes if metric in item["batches"]]
             if len(samples) == len(processes):
                 summary.append({**info, "metric": metric, "avg_us": statistics.fmean(samples) / 1000,
                                 "scope": "batch",
+                                "batch_amortized_us": statistics.fmean(samples) / (1000 * ident["connections"]),
                                 "min_us": min(samples) / 1000, "max_us": max(samples) / 1000,
                                 **distribution(samples, 1000)})
 
@@ -426,11 +530,13 @@ def write_tables(out, jobs):
     ident = ("source", "round", *AXES, "repeat")
     process_keys = ident + ("role", "pair", "port", "jetty_id", "exit_code", "log", "valid_round")
     write_csv(out / "rounds.csv", rounds, ident + ("valid", "error"))
-    write_csv(out / "processes.csv", processes, process_keys + tuple(SCALARS.values()) + ("verified", "error"))
+    windows = tuple(k + "_ns" for k in (*TRACE_BATCH_PHASES, *WINDOWS, "startup_to_ready"))
+    write_csv(out / "processes.csv", processes,
+              process_keys + tuple(SCALARS.values()) + windows + ("verified", "error"))
     write_csv(out / "stages.csv", stages, process_keys + ("phase", "scope") + COUNTS + TIMES + PERCENTILES)
     write_csv(out / "summary.csv", summary, (*AXES, "role", "valid_rounds", "scheduled_rounds",
               "process_samples", "metric", "scope", "connection_samples", "avg_us", "min_us", "max_us",
-              "sum_us", "mean_process_total_us", *PERCENTILES))
+              "sum_us", "mean_process_total_us", "batch_amortized_us", *PERCENTILES))
     memory_keys = (*AXES, "role", "scope", "phase", "bytes")
     memory_groups = defaultdict(list)
     for row in memory:
@@ -440,6 +546,13 @@ def write_tables(out, jobs):
     write_csv(out / "memory_summary.csv",
               [{**dict(zip(memory_keys, group)), **distribution(samples, 1000)}
                for group, samples in sorted(memory_groups.items())], memory_keys + PERCENTILES)
+    matrix_jobs = {(job["source"], job["round"]) for job in jobs if job.get("tp_matrix")}
+    write_pairs(out, ({"run": p["source"], "scenario": p["scenario"], "mode": p["mgmt_proto"],
+                       "compact_sync": int(p["compact_sync"]), "cold_start": int(p["cold_start"]),
+                       "connections": p["connections"], "process_pairs": p["process_pairs"],
+                       "pair": p["pair"], "role": p["role"], "repeat": p["repeat"], "case": case_name(p),
+                       "batch": {k: p[k + "_ns"] for k in ("batch_ready", *WINDOWS)} if p["valid_round"] else None}
+                      for p in processes if (p["source"], p["round"]) in matrix_jobs))
     return rounds, summary
 
 
@@ -457,10 +570,10 @@ def write_bottlenecks(path, rounds, summary):
         "# URMA 建连时延分析", "",
         f"完整成功轮次 {sum(row['valid'] for row in rounds)} / {len(rounds)}。",
         "统计使用完整成功轮次。阶段明细、内存样本和异常原因见 stages.csv、memory.csv 和 rounds.csv。", "",
-        "| 管理通道 | 场景 | 每进程连接对 | 并发进程对 | TP aware | segment 字节 | 每 Jetty segment | token 模式 | 端 | 有效轮 | 本地建联 p50 / p99 | 最慢建联步骤 | 最慢拆连步骤 | 最慢进程就绪 p50 / p99（ms） |",
-        "| --- | --- | ---: | ---: | --- | ---: | --- | --- | --- | ---: | --- | --- | --- | ---: |",
+        "| 管理通道 | 场景 | 每进程连接对 | 并发进程对 | TP aware | segment 字节 | 每 Jetty segment | token 模式 | 精简同步 | 冷启动 | 端 | 有效轮 | 逐 Jetty 调用和（共享段另计）p50 / p99 | 最慢建联步骤 | 最慢拆连步骤 | 最慢进程就绪 p50 / p99（ms） |",
+        "| --- | --- | ---: | ---: | --- | ---: | --- | --- | --- | --- | --- | ---: | --- | --- | --- | ---: |",
     ]
-    for (protocol, scenario, connections, pairs, aware, segment_bytes, per_jetty, token_mode, role), metrics in sorted(grouped.items()):
+    for (protocol, scenario, connections, pairs, aware, segment_bytes, per_jetty, token_mode, compact, cold, role), metrics in sorted(grouped.items()):
         setup_names = [phase for phase in (*SETUP, *SEGMENT_SETUP, "get_tp") if phase in metrics]
         teardown_names = [phase for phase in (*TEARDOWN, *SEGMENT_TEARDOWN) if phase in metrics]
         stat = "p50_us" if all("p50_us" in metrics[phase] for phase in (*setup_names, *teardown_names)) else "avg_us"
@@ -471,10 +584,19 @@ def write_bottlenecks(path, rounds, summary):
         local = format_phase(metrics[LOCAL_SETUP]) if LOCAL_SETUP in metrics else "—"
         setup_label = setup["metric"] + (" [batch_call]" if setup["scope"] == "batch_call" else "")
         teardown_label = teardown["metric"] + (" [batch_call]" if teardown["scope"] == "batch_call" else "")
-        lines.append(f"| {protocol} | {label} | {connections} | {pairs} | {aware} | {segment_bytes} | {per_jetty} | {token_mode} | {role} | {ready['valid_rounds']} | "
+        lines.append(f"| {protocol} | {label} | {connections} | {pairs} | {aware} | {segment_bytes} | {per_jetty} | {token_mode} | {compact} | {cold} | {role} | {ready['valid_rounds']} | "
                      f"{local} | {format_phase(setup, setup_label + ' ')} | "
                      f"{format_phase(teardown, teardown_label + ' ')} | "
                      f"{ready['p50_us']/1000:.3f} / {ready['p99_us']/1000:.3f} (n={ready['percentile_samples']}) |")
+    if any("tp_path" in metrics for metrics in grouped.values()):
+        lines += ["", "## 建链窗口（整批 p50 / p99）", "",
+                  "| 管理通道 | 场景 | N | 进程对 | TP | 段字节 | 独立段 | token | 精简同步 | 冷启动 | 端 | 总体 | TP 路径 | segment 全程 |",
+                  "|---|---|---:|---:|---|---:|---|---|---|---|---|---:|---:|---:|"]
+        for key, metrics in sorted(grouped.items()):
+            if "tp_path" in metrics:
+                cells = [str(v).replace("|", "&#124;") for v in key]
+                cells.extend(format_phase(metrics[k]) for k in ("batch_ready_us", "tp_path", "segment_path"))
+                lines.append("| " + " | ".join(cells) + " |")
     if grouped:
         lines += ["", "按阶段 p50 排序。只有汇总日志时，阶段列显示带标签的均值。"
                   "每轮对同一端取各进程 batch_ready_us 的最大值，再对这些轮次值取分位数。"

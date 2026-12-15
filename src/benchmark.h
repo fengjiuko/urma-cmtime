@@ -28,11 +28,10 @@ enum control_stage {
 enum round_mode {
     ROUND_WARMUP,
     ROUND_MEASURE,
-    ROUND_MEASURE_LIVE,
-    ROUND_VERIFY
+    ROUND_MEASURE_LIVE
 };
 
 bool run_round(struct control *control, struct endpoint *ep, uint32_t count,
-               enum round_mode mode);
+               enum round_mode mode, bool verify);
 
 #endif

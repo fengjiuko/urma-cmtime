@@ -15,6 +15,8 @@ import subprocess
 import sys
 import time
 
+from cmtime_matrix import cases
+
 
 def integer(value, name, low, high):
     if type(value) is not int or not low <= value <= high:
@@ -47,7 +49,7 @@ def object_fields(value, name, allowed):
 
 def read_config(path):
     raw = object_fields(json.loads(path.read_text(encoding="utf-8-sig")), "config",
-                        "server client mgmt_proto base_port base_jetty_id startup_timeout_s process_timeout_s cmtime_timeout_ms verify live_metrics tp_aware segment_bytes seg_pre_jetty token_id_mode scenarios")
+                        "server client mgmt_proto base_port base_jetty_id startup_timeout_s process_timeout_s cmtime_timeout_ms verify live_metrics tp_aware segment_bytes seg_pre_jetty token_id_mode tp_matrix compact_sync cold_start scenarios")
     protocol = raw.get("mgmt_proto", "tcp")
     if protocol not in ("tcp", "ub"):
         raise ValueError("mgmt_proto must be tcp or ub")
@@ -84,7 +86,7 @@ def read_config(path):
         ("segment_bytes", 0, 0, 2**32 - 1),
     ):
         cfg[name] = integer(raw.get(name, default), name, low, high)
-    for flag in ("verify", "live_metrics", "tp_aware", "seg_pre_jetty"):
+    for flag in ("verify", "live_metrics", "tp_aware", "seg_pre_jetty", "tp_matrix", "compact_sync", "cold_start"):
         cfg[flag] = raw.get(flag, False)
         if type(cfg[flag]) is not bool:
             raise ValueError(f"{flag} must be true or false")
@@ -93,6 +95,8 @@ def read_config(path):
         raise ValueError("token_id_mode must be table or entry")
     if not cfg["segment_bytes"] and (cfg["seg_pre_jetty"] or cfg["token_id_mode"] == "entry"):
         raise ValueError("Segment layout and entry token mode require segment_bytes > 0")
+    if cfg["tp_matrix"] and (cfg["tp_aware"] or cfg["segment_bytes"] or cfg["live_metrics"]):
+        raise ValueError("tp_matrix sets TP and segment options and requires live_metrics=false")
     if cfg["startup_timeout_s"] * 1000 >= cfg["cmtime_timeout_ms"]:
         raise ValueError("startup_timeout_s must be shorter than the cmtime accept timeout")
     if cfg["process_timeout_s"] * 1000 <= cfg["cmtime_timeout_ms"]:
@@ -137,6 +141,8 @@ def read_config(path):
 
     needed = sum(len(s["connections"]) * sum(s["process_pairs"]) * s["repeats"]
                  for s in cfg["scenarios"])
+    if cfg["tp_matrix"]:
+        needed *= 6
     if protocol == "tcp" and cfg["base_port"] + needed - 1 > 65535:
         raise ValueError(f"The matrix needs {needed} TCP ports starting at {cfg['base_port']}")
     if protocol == "ub" and cfg["base_jetty_id"] + needed - 1 > 2**32 - 1:
@@ -151,16 +157,20 @@ def schedule(cfg):
     for scenario in cfg["scenarios"]:
         for count, pairs, repeat in itertools.product(
                 scenario["connections"], scenario["process_pairs"], range(1, scenario["repeats"] + 1)):
-            sequence += 1
-            yield {"round": sequence, "scenario": scenario["name"], "connections": count,
-                   "process_pairs": pairs, "repeat": repeat, "first_port": port,
-                   "mgmt_proto": cfg["mgmt_proto"], "first_jetty_id": jetty_id,
-                   "tp_aware": cfg["tp_aware"], "segment_bytes": cfg["segment_bytes"],
-                   "seg_pre_jetty": int(cfg["seg_pre_jetty"]) if cfg["segment_bytes"] else 0,
-                   "token_id_mode": cfg["token_id_mode"] if cfg["segment_bytes"] else "none",
-                   "verify": cfg["verify"], "live_metrics": cfg["live_metrics"]}
-            port += pairs
-            jetty_id += pairs
+            variants = cases(repeat) if cfg.get("tp_matrix") else [{
+                "tp_aware": cfg["tp_aware"], "segment_bytes": cfg["segment_bytes"],
+                "seg_pre_jetty": int(cfg["seg_pre_jetty"]) if cfg["segment_bytes"] else 0,
+                "token_id_mode": cfg["token_id_mode"] if cfg["segment_bytes"] else "none"}]
+            for settings in variants:
+                sequence += 1
+                yield {"round": sequence, "scenario": scenario["name"], "connections": count,
+                       "process_pairs": pairs, "repeat": repeat, "first_port": port,
+                       "mgmt_proto": cfg["mgmt_proto"], "first_jetty_id": jetty_id,
+                       "cold_start": cfg.get("cold_start", False), "compact_sync": cfg.get("compact_sync", False),
+                       "tp_matrix": cfg.get("tp_matrix", False), **settings,
+                       "verify": cfg["verify"], "live_metrics": cfg["live_metrics"]}
+                port += pairs
+                jetty_id += pairs
 
 
 def host_command(host, argv):
@@ -191,17 +201,21 @@ def test_command(cfg, role, job, index):
             argv += ["--bind", host["bind"]]
     else:
         argv += ["--client", cfg["server"]["address"]]
+    if job.get("compact_sync"):
+        argv.append("--compact-sync")
+    if job.get("cold_start"):
+        argv.append("--cold-start")
     if cfg["verify"]:
         argv.append("--verify")
     if cfg["live_metrics"]:
         argv.append("--live-metrics")
-    if cfg["tp_aware"]:
+    if job["tp_aware"]:
         argv.append("--tp-aware")
-    if cfg["segment_bytes"]:
-        argv += ["--segment-bytes", str(cfg["segment_bytes"])]
-        if cfg["seg_pre_jetty"]:
+    if job["segment_bytes"]:
+        argv += ["--segment-bytes", str(job["segment_bytes"])]
+        if job["seg_pre_jetty"]:
             argv.append("--seg_pre_jetty")
-        argv += ["--token-id-mode", cfg["token_id_mode"]]
+        argv += ["--token-id-mode", job["token_id_mode"]]
     return host_command(host, argv)
 
 
@@ -419,8 +433,9 @@ def run(cfg, jobs, out, keep_going):
         scenario = next(item for item in cfg["scenarios"] if item["name"] == name)
         try:
             hook(scenario, "start", out)
-            time.sleep(scenario["settle_s"])
-            for job in group:
+            for index, job in enumerate(group):
+                if index == 0 or job["tp_matrix"]:
+                    time.sleep(scenario["settle_s"])
                 print(f"Round {job['round']}: {name}, {job['process_pairs']} process pairs x "
                       f"{job['connections']} Jetty pairs, repetition {job['repeat']}", flush=True)
                 if not run_round(cfg, job, out):
@@ -453,6 +468,7 @@ def main():
                 last = first + job["process_pairs"] - 1
                 print(f"{job['round']:5} {job['scenario']:20} connections={job['connections']} "
                       f"pairs={job['process_pairs']} repeat={job['repeat']} "
+                      f"tp={int(job['tp_aware'])} bytes={job['segment_bytes']} per_jetty={job['seg_pre_jetty']} "
                       f"{cfg['mgmt_proto']}_ids={first}-{last}")
             return 0
         if not sys.platform.startswith("linux"):

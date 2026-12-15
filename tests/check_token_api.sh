@@ -55,3 +55,8 @@ for key,pairs in groups.items():
         print('inner median ns', statistics.median(b for a,b in pairs),
               'gap p50/p99 ns', gap[(len(gap)-1)//2], gap[len(gap)-1-len(gap)//100])
 PY
+
+gcc -O2 -std=gnu11 -D_GNU_SOURCE -Wall -Werror -I"$core/include" -I"$root/src" \
+    "$root/tests/fixtures/window_provider.c" "$root"/src/*.c -Wl,--wrap=endpoint_open \
+    -L"$lib" -Wl,-rpath,"$lib" -lurma -o "$out/window_check"
+python3 -B "$root/tests/check_windows.py" "$out/window_check"

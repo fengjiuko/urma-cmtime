@@ -27,6 +27,8 @@ struct config {
     bool server;
     bool verify;
     bool live_metrics;
+    bool compact_sync;
+    bool cold_start;
     bool tp_aware;
     bool seg_pre_jetty;
     bool token_id_entry;
@@ -49,8 +51,10 @@ static void usage(FILE *stream)
         "  -c, --connections N    Jetty pairs in the measured batch (default 100)\n"
         "  -t, --timeout-ms MS    Timeout for management setup, exchanges and\n"
         "                        verification polling (default 30000)\n"
-        "  -v, --verify           Run one extra SEND/RECV check after timing\n"
+        "  -v, --verify           Verify measured Jettys after timing (READ with segments)\n"
         "  -l, --live-metrics     Print results as measured stages finish\n"
+        "      --compact-sync     Piggyback registration and TP status on descriptors\n"
+        "      --cold-start       Skip warmup and time management open through ready\n"
         "      --tp-aware         Exchange TP handles and use explicit import/bind\n"
         "      --segment-bytes N  Bytes per Jetty in a shared segment (default 0: disabled)\n"
         "      --seg_pre_jetty    Register/import a separate segment per Jetty\n"
@@ -76,7 +80,7 @@ static bool parse_number(const char *arg, uint32_t min, uint32_t max, uint32_t *
 static bool parse_args(int argc, char **argv, struct config *cfg)
 {
     enum { OPT_MGMT_PROTO = 256, OPT_MGMT_ADDR, OPT_TP_AWARE, OPT_SEGMENT_BYTES,
-           OPT_SEG_PRE_JETTY, OPT_TOKEN_ID_MODE };
+           OPT_SEG_PRE_JETTY, OPT_TOKEN_ID_MODE, OPT_COMPACT, OPT_COLD };
     static const struct option options[] = {
         {"server", no_argument, NULL, 's'},
         {"client", required_argument, NULL, 'C'},
@@ -93,6 +97,8 @@ static bool parse_args(int argc, char **argv, struct config *cfg)
         {"timeout-ms", required_argument, NULL, 't'},
         {"verify", no_argument, NULL, 'v'},
         {"live-metrics", no_argument, NULL, 'l'},
+        {"compact-sync", no_argument, NULL, OPT_COMPACT},
+        {"cold-start", no_argument, NULL, OPT_COLD},
         {"tp-aware", no_argument, NULL, OPT_TP_AWARE},
         {"tp_aware", no_argument, NULL, OPT_TP_AWARE},
         {"segment-bytes", required_argument, NULL, OPT_SEGMENT_BYTES},
@@ -114,6 +120,8 @@ static bool parse_args(int argc, char **argv, struct config *cfg)
         case 'b': cfg->bind_host = optarg; break;
         case 'v': cfg->verify = true; break;
         case 'l': cfg->live_metrics = true; break;
+        case OPT_COMPACT: cfg->compact_sync = true; break;
+        case OPT_COLD: cfg->cold_start = true; break;
         case OPT_TP_AWARE: cfg->tp_aware = true; break;
         case OPT_SEG_PRE_JETTY: cfg->seg_pre_jetty = true; break;
         case OPT_TOKEN_ID_MODE:
@@ -201,14 +209,17 @@ static bool parse_args(int argc, char **argv, struct config *cfg)
 static bool hello(struct control *control, const struct config *cfg)
 {
     /* Check version before exchanging the extended settings. */
-    uint32_t local[] = {htonl(0x55434d54), htonl(cfg->segment_bytes ? 3 : 2),
-                        htonl(cfg->count), htonl(cfg->verify)};
+    /* In-place verification changes the phase sequence. Reject an old peer before setup. */
+    uint32_t version = (cfg->segment_bytes ? 3 : 2) + (cfg->verify ? 2 : 0);
+    uint32_t flags = cfg->verify | (cfg->compact_sync << 1) | (cfg->cold_start << 2) |
+                     (cfg->live_metrics << 3);
+    uint32_t local[] = {htonl(0x55434d54), htonl(version), htonl(cfg->count), htonl(flags)};
     uint32_t remote[4];
     if (control_exchange(control, local, remote, sizeof(local)) != 0) {
         return false;
     }
     if (memcmp(local, remote, sizeof(local)) != 0) {
-        fprintf(stderr, "Peer must use the same protocol version, connection count and --verify setting\n");
+        fprintf(stderr, "Peer must use the same protocol version, connection count and verification, sync, warmup and live settings\n");
         return false;
     }
     uint32_t settings[] = {htonl(cfg->tp_aware), htonl(cfg->segment_bytes)}, peer[2];
@@ -290,6 +301,7 @@ int main(int argc, char **argv)
         host = "0.0.0.0";
     }
     int opened;
+    uint64_t cold_start_ns = cfg.cold_start ? now_ns() : 0;
     if (cfg.protocol == CONTROL_UB) {
         opened = control_ub_open(&control, cfg.device, cfg.eid_index, cfg.mgmt_addr,
                                  cfg.client_host, cfg.jetty_id);
@@ -303,7 +315,8 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
 
-    struct endpoint ep = {.tp_aware = cfg.tp_aware, .segment_bytes = cfg.segment_bytes,
+    struct endpoint ep = {.compact_sync = cfg.compact_sync, .cold_start_ns = cold_start_ns,
+                          .tp_aware = cfg.tp_aware, .segment_bytes = cfg.segment_bytes,
                           .seg_pre_jetty = cfg.seg_pre_jetty, .token_id_entry = cfg.token_id_entry};
     uint64_t started = now_ns();
     bool ok = endpoint_open(&ep, cfg.device, cfg.eid_index, cfg.count);
@@ -312,21 +325,17 @@ int main(int argc, char **argv)
     }
     ok = control_phase(&control, STAGE_ENDPOINT, ok);
     if (ok) {
-        printf("resource_config values=requested transport=rc tp_type=rtp send_depth=1 receive_depth=1 cq_depth=2 max_sge=1 inline_bytes=0 rnr_retry=%u err_timeout=%u warmup_connections=1 verify_after_timing=%u\n",
-               ep.jetty_cfg.jfs_cfg.rnr_retry, ep.jetty_cfg.jfs_cfg.err_timeout, cfg.verify);
+        printf("resource_config values=requested transport=rc tp_type=rtp send_depth=1 receive_depth=1 cq_depth=2 max_sge=1 inline_bytes=0 rnr_retry=%u err_timeout=%u warmup_connections=%u verify_after_timing=%u\n",
+               ep.jetty_cfg.jfs_cfg.rnr_retry, ep.jetty_cfg.jfs_cfg.err_timeout, !cfg.cold_start, cfg.verify);
+    }
+    if (ok && !cfg.cold_start) {
         printf("Warming up one connection\n");
-        ok = run_round(&control, &ep, 1, ROUND_WARMUP);
+        ok = run_round(&control, &ep, 1, ROUND_WARMUP, false);
     }
     if (ok) {
         printf("Measuring %u connections\n", cfg.count);
         enum round_mode mode = cfg.live_metrics ? ROUND_MEASURE_LIVE : ROUND_MEASURE;
-        ok = run_round(&control, &ep, cfg.count, mode);
-    }
-    if (ok && cfg.verify) {
-        ok = run_round(&control, &ep, 1, ROUND_VERIFY);
-        if (ok) {
-            printf("URMA SEND/RECV verification passed\n");
-        }
+        ok = run_round(&control, &ep, cfg.count, mode, cfg.verify);
     }
 
     bool phase_ok = token_timing_phase("shutdown");

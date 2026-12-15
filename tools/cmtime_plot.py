@@ -14,6 +14,7 @@ COLORS = {
     "unbind_jetty": "#CC79A7", "unimport_jetty": "#56B4E9", "delete_jetty": "#895200",
     "local_setup": "#584771",
     "slowest_batch_ready_us": "#404552",
+    "tp_path": "#0072B2", "segment_path": "#009E73", "batch_ready_us": "#6A428A",
 }
 PANELS = (
     ("Setup / per connection", "latency (µs)", ("create_jetty", "import_jetty", "bind_jetty", "local_setup")),
@@ -24,16 +25,21 @@ STYLE = (("-", "o"), ("--", "s"), ("-.", "^"), (":", "D"), ("-", "x"), ("--", "v
 
 
 def draw(path, rows, horizontal, fixed, value, xvalues, stat):
-    scenario_keys = ("mgmt_proto", "scenario", "tp_aware", "segment_bytes", "seg_pre_jetty", "token_id_mode")
+    scenario_keys = ("mgmt_proto", "scenario", "tp_aware", "segment_bytes", "seg_pre_jetty", "token_id_mode", "compact_sync", "cold_start")
     scenarios = sorted({tuple(r[key] for key in scenario_keys) for r in rows})
     samples = {(tuple(r[key] for key in scenario_keys), r["role"], r["metric"], r[horizontal]): r[stat]
                for r in rows if stat in r}
     statistic = {"avg_us": "Mean", "p50_us": "p50", "p99_us": "p99"}[stat]
-    fig, axes = plt.subplots(3, 2, sharex=True, sharey="row", figsize=(11.6, 8))
+    panels = PANELS
+    if any(r["metric"] == "tp_path" for r in rows):
+        panels += (("Batch ready / per process", "elapsed (ms)", ("batch_ready_us",)),
+                   ("TP path / per process", "elapsed (ms)", ("tp_path",)),
+                   ("Segment path / per process", "elapsed (ms)", ("segment_path",)))
+    fig, axes = plt.subplots(len(panels), 2, sharex=True, sharey="row", figsize=(14, 2.5 * len(panels) + 2))
     xlabel = {"connections": "Jetty pairs per process", "process_pairs": "Concurrent process pairs"}
 
     for column, role in enumerate(("server", "client")):
-        for row, (panel, ylabel, metrics) in enumerate(PANELS):
+        for row, (panel, ylabel, metrics) in enumerate(panels):
             ax = axes[row, column]
             ax.set_title(f"{role.capitalize()} · {panel}", fontsize=10, loc="left")
             if row < 2:
@@ -41,7 +47,7 @@ def draw(path, rows, horizontal, fixed, value, xvalues, stat):
             for index, scenario in enumerate(scenarios):
                 style, marker = STYLE[index % len(STYLE)]
                 for metric in metrics:
-                    scale = 1000 if row == 2 else 1
+                    scale = 1000 if row >= 2 else 1
                     ys = [samples.get((scenario, role, metric, x), math.nan) / scale for x in xvalues]
                     if all(math.isnan(y) for y in ys):
                         continue
@@ -55,9 +61,10 @@ def draw(path, rows, horizontal, fixed, value, xvalues, stat):
             ax.spines[["top", "right"]].set_visible(False)
             if column == 0:
                 ax.set_ylabel(f"{statistic} {ylabel}")
-            if row == 2:
+            if row >= 2:
                 ax.set_ylim(bottom=0)
                 ax.ticklabel_format(axis="y", style="plain", useOffset=False)
+            if row == len(panels) - 1:
                 ax.set_xlabel(xlabel[horizontal])
                 if len(xvalues) > 1 and xvalues[-1] / xvalues[0] >= 8:
                     ax.set_xscale("log")
@@ -70,18 +77,18 @@ def draw(path, rows, horizontal, fixed, value, xvalues, stat):
 
     visible = {key[2] for key in samples}
     phase_legend = [Line2D([], [], color=COLORS[metric], label=metric.removesuffix("_jetty"))
-                    for metric in COLORS if metric in visible and metric != "slowest_batch_ready_us"]
+                    for metric in COLORS if metric in visible and metric not in ("slowest_batch_ready_us", "batch_ready_us")]
     scenario_legend = [Line2D([], [], color="#404552", ls=STYLE[i % len(STYLE)][0],
                               marker=STYLE[i % len(STYLE)][1],
                               label=f"{name[1]} ({name[0]}, tp_aware={name[2]}, seg={name[3]}, "
-                                    f"per_jetty={name[4]}, token={name[5]})")
+                                    f"per_jetty={name[4]}, token={name[5]}, compact={int(name[6])}, cold={int(name[7])})")
                        for i, name in enumerate(scenarios)]
     fig.suptitle(f"URMA connection latency · {xlabel[fixed]} = {value}", y=0.98, fontsize=15)
     fig.legend(handles=phase_legend, loc="upper center", bbox_to_anchor=(0.5, 0.933),
                ncol=max(1, len(phase_legend)), frameon=False, fontsize=9)
     fig.legend(handles=scenario_legend, loc="upper center", bbox_to_anchor=(0.5, 0.898),
-               ncol=min(4, len(scenario_legend)), frameon=False, fontsize=9)
-    fig.subplots_adjust(left=0.085, right=0.97, top=0.85 - 0.035 * ((len(scenarios)-1)//4),
+               ncol=min(2, len(scenario_legend)), frameon=False, fontsize=9)
+    fig.subplots_adjust(left=0.085, right=0.97, top=0.85 - 0.024 * ((len(scenarios)-1)//2),
                         bottom=0.08, hspace=0.37, wspace=0.14)
     fig.savefig(path, dpi=160, facecolor="white")
     plt.close(fig)

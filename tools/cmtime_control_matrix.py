@@ -19,6 +19,8 @@ def main():
     parser.add_argument('--eid-index',type=int,default=0)
     parser.add_argument('--cpus',help='Comma-separated local-NUMA CPU IDs, one CPU per simultaneous process')
     parser.add_argument('--out',type=Path,required=True)
+    parser.add_argument('--tp-matrix', action='store_true',
+                        help='Generate one interleaved six-case TP matrix per protocol')
     args=parser.parse_args()
     try:
         cpus=[] if not args.cpus else list(map(int,args.cpus.split(',')))
@@ -27,17 +29,18 @@ def main():
         if not Path(args.binary).is_absolute():
             raise ValueError('--binary must be an absolute path')
         pending=[]
-        for memory,size in (('noSEG',0),('shared4K',4096)):
+        layouts = [('tp-matrix', 0)] if args.tp_matrix else [('noSEG', 0), ('shared4K', 4096)]
+        for memory,size in layouts:
             for protocol,address in (('tcp',args.server_ip),('ub',args.server_eid)):
                 cfg={'server':{'ssh':args.server_ssh,'address':address,'binary':args.binary,
                                'device':args.device,'eid_index':args.eid_index,'cpus':cpus},
                      'client':{'binary':args.binary,'device':args.device,'eid_index':args.eid_index,'cpus':cpus},
                      'mgmt_proto':protocol,'base_port':18515,'base_jetty_id':21115,
                      'startup_timeout_s':20,'cmtime_timeout_ms':120000,'process_timeout_s':300,
-                     'verify':False,'live_metrics':False,'tp_aware':True,'segment_bytes':size,
+                     'verify':False,'live_metrics':False,'tp_aware':not args.tp_matrix,'tp_matrix':args.tp_matrix,'segment_bytes':size,
                      'seg_pre_jetty':False,'token_id_mode':'table',
                      'scenarios':[{'name':'concurrent-setup','connections':[1,10,100],
-                                   'process_pairs':[1,4,16],'repeats':30,'settle_s':2}]}
+                                   'process_pairs':[1] if args.tp_matrix else [1,4,16],'repeats':30,'settle_s':2}]}
                 name=f'{protocol}-{memory}.json'
                 with tempfile.TemporaryDirectory() as validation:
                     path=Path(validation)/name

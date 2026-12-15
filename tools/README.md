@@ -125,7 +125,7 @@ python3 tools/cmtime_compare.py urma-tcp-client.log urma-ub-client.log \
 输出 `samples.csv` 保留纳秒整数、来源、结果块和样本编号。
 `summary.csv` 使用相同配置下的原始样本计算 p50、p99、样本数和有效结果块数。
 配置包括 stack、mode、端别、结果组、连接数、TP 模式、segment 大小、
-共享接收队列设置和工作线程数。当前结构版本为 `version=1`。
+共享接收队列设置和工作线程数。URMA 使用 `version=2`，解析器兼容完整的 URMA 和 RDMA `version=1` 日志。
 RDMA 的真实 QP 结果组为 `qp_conn`，模拟 QP 的 `cm_conn` 和普通 socket 另有组标识。
 
 | 字段 | 含义 |
@@ -176,3 +176,52 @@ scope=batch_call 表示共享资源的一次调用，queue_wait 表示应用工�
 summary.csv 的 batch_amortized_us 仅对 batch 行计算，公式为 avg_us / connections。
 CM 的 full_connect 和 cm_connect 均区分 async 与 batch。
 开启 URMA_API_TIMING=1 并加载诊断版 liburma 后，可查看 alloc_token_id_api 及逐次外内差值 alloc_token_id_gap。
+
+<a id="tp-matrix"></a>
+
+## TP 与 segment 配对复测
+
+先在两端从同一提交重新构建。默认使用原有分阶段同步和一条预热连接，正式测试关闭实时打印和 token 探针。每个管理通道、N 和重复轮次内运行六组配置。
+
+| 布局 | SEGMENT_BYTES | SEG_PRE_JETTY | TP_AWARE |
+|---|---:|---:|---|
+| none | 0 | 0 | 0、1 |
+| shared | 4096 | 0 | 0、1 |
+| independent | 4096 | 1 | 0、1 |
+
+共享布局为每端一次注册 4096 × N 字节。独立布局每端注册 N 个 4096 字节段。固定 table 模式，奇数轮先跑 TP=0，偶数轮先跑 TP=1，轮换三种布局的顺序。建议固定 CPU、NUMA、设备、EID 和软件版本。
+
+### 两端分别启动
+
+先设置现有的 DEV、EID_IDX、SYNC_PEER_IP、LISTEN_IP 和 PEER_IP。UB 客户端还要设置服务端 PEER_EID。两端各自的 URMA_REPO 指向本次构建的仓库。先在服务端运行第一行，再在客户端运行第二行。
+
+```bash
+PROTOCOLS=tcp COUNTS="1 3" REPEAT=2 VERIFY=1 bash tools/retest.sh server matrix
+PROTOCOLS=tcp COUNTS="1 3" REPEAT=2 VERIFY=1 bash tools/retest.sh client matrix
+```
+
+去掉示例的环境变量即按 TCP、UB，N=1/10/100，每档 30 轮运行。默认 VERIFY=0，可设为 1 启用计时后的逐条验证。COLD_START=1 和 COMPACT_SYNC=1 分别启用冷启动和精简同步。每次复测生成独立目录。也可在原 `urma_tcp_run.sh` 或 `urma_run_pub_jetty.sh` 上设置 `TP_MATRIX=1`、`COUNT_MIN`、`COUNT_MAX`、`REPEAT`，明确给两侧指定新的 LOGFILE。配对模式需要 TCP 调度同步，业务管理通道随脚本选择。
+
+两端脚本各自产生本端报告。将两端日志放在不同目录后可合并生成慢端结果。
+
+```bash
+python3 tools/cmtime_compare.py server-logs/*.log client-logs/*.log --out runs/paired
+```
+
+### 单一调度端
+
+在 `cmtime_sweep.py` 配置顶层设置 `"tp_matrix": true`，删除固定的 TP 和 segment 选项。可选 `cold_start` 和 `compact_sync` 均为布尔值。也可在原 `cmtime_control_matrix.py` 命令中附加 `--tp-matrix` 生成 tcp-tp-matrix.json、ub-tp-matrix.json，默认每档一对进程。调度端按每个实际批次分配独立端口或 Jetty ID，并在矩阵的相邻批次间等待 settle_s。
+
+```bash
+python3 tools/cmtime_sweep.py configs/tcp-tp-matrix.json --dry-run
+python3 tools/cmtime_sweep.py configs/tcp-tp-matrix.json --out runs/tcp
+python3 tools/cmtime_report.py runs/tcp --out runs/tcp-report
+```
+
+### 读取结果
+
+- `summary.csv` 保留原始分布。调度报告中的 `batch_ready_us` 对应统一报告中的 `batch_ready`，另外查看 `tp_path`、`segment_path`、`setup_local`。三条连续路径与各项本地调用的关系见[计时口径](../README.md#计时口径)。旧版日志保留原有指标。
+- `paired.csv` 按实验、协议、同步和预热策略、规模、进程对、端别和重复轮次配对。每项取 variant 减 baseline，负值表示变快。每种布局对比 TP1 与 TP0，每种 TP 对比共享或独立段与无段。对比总体、TP 路径、段路径和本地操作和。跨配置总时延增量和同轮段窗口分别保留。
+- `slower_endpoint` 取同一轮同一指标的双端持续时间最大值，再比较两组。只提供单端日志时仅生成该端结果。`paired_summary.csv` 统计配对差值的均值、p50 和 p99，列出计划数和有效数。缺少配对项标为 incomplete，排除出分布。30 轮的最近秩 p99 为最大值。
+- 解析器按模式检查必需交换、同步、样本数、父子窗口和本地操作和。调度端还检查两端退出码与验证覆盖。错误明细见 rounds.csv 和 processes.csv。双端脚本记录双方成功后才写 matrix_ok。
+- 不依赖设备的检查可使用 `python3 -m unittest discover -s tests`，再运行 `bash tests/check_token_api.sh "$SDK_SRC" "$NEW_OUTPUT_DIR"`，后者在独立目录构建 liburma 和测试程序，通过 TCP 回环、模拟 provider 和错误注入检查两种采集流程。

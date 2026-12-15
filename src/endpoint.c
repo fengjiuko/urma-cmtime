@@ -151,7 +151,7 @@ bool endpoint_close(struct endpoint *ep)
     return ok;
 }
 
-bool endpoint_post_receive(struct endpoint *ep, urma_jetty_t *jetty, bool server)
+bool endpoint_prepare_verify(struct endpoint *ep, bool server)
 {
     long page_size = sysconf(_SC_PAGESIZE);
     if (page_size < 2 * MESSAGE_SIZE) {
@@ -187,6 +187,12 @@ bool endpoint_post_receive(struct endpoint *ep, urma_jetty_t *jetty, bool server
         return false;
     }
 
+    return true;
+}
+
+bool endpoint_post_receive(struct endpoint *ep, urma_jetty_t *jetty)
+{
+    memset((char *)ep->verify_buffer + MESSAGE_SIZE, 0, MESSAGE_SIZE);
     urma_sge_t sge = {
         .addr = (uintptr_t)ep->verify_buffer + MESSAGE_SIZE,
         .len = MESSAGE_SIZE,
@@ -257,4 +263,38 @@ bool endpoint_check_message(struct endpoint *ep, urma_jetty_t *jetty, urma_targe
         return false;
     }
     return true;
+}
+
+/* One outstanding READ per shared completion queue, into independent scratch space. */
+bool endpoint_check_read(struct endpoint *ep, urma_jetty_t *jetty, urma_target_jetty_t *target,
+                         urma_target_seg_t *remote, uint64_t address, const void *expected,
+                         uint32_t length, uint32_t timeout_ms)
+{
+    memset(ep->verify_buffer, 0, length);
+    urma_sge_t src = {.addr = address, .len = length, .tseg = remote};
+    urma_sge_t dst = {.addr = (uintptr_t)ep->verify_buffer, .len = length, .tseg = ep->verify_segment};
+    urma_jfs_wr_t wr = {
+        .opcode = URMA_OPC_READ, .flag.bs.complete_enable = 1,
+        .user_ctx = SEND_CONTEXT, .tjetty = target,
+        .rw.src = {.sge = &src, .num_sge = 1},
+        .rw.dst = {.sge = &dst, .num_sge = 1}
+    };
+    urma_jfs_wr_t *bad = NULL;
+    if (!urma_ok(urma_post_jetty_send_wr(jetty, &wr, &bad), "verify READ")) {
+        return false;
+    }
+    uint64_t deadline = now_ns() + timeout_ms * UINT64_C(1000000);
+    do {
+        urma_cr_t cr;
+        int n = urma_poll_jfc(ep->jfc, 1, &cr);
+        if (n < 0) {
+            return false;
+        }
+        if (n == 1) {
+            return cr.status == URMA_CR_SUCCESS && !cr.flag.bs.s_r && cr.user_ctx == SEND_CONTEXT &&
+                   memcmp(ep->verify_buffer, expected, length) == 0;
+        }
+    } while (now_ns() < deadline);
+    fprintf(stderr, "Timed out waiting for verification READ\n");
+    return false;
 }

@@ -10,6 +10,10 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
+
+from cmtime_matrix import case_name, cases
+from cmtime_report import parse_output, validate
 
 
 MODES = ("rdma-cm", "rdma-tcp", "urma-ub", "urma-tcp")
@@ -40,7 +44,7 @@ def required(name):
     return value
 
 
-def benchmark_args(mode, server, timeout_ms, verify, segment_bytes):
+def benchmark_args(mode, server, timeout_ms, verify, segment_bytes, variant=None):
     repo = Path(__file__).resolve().parent.parent
     mode_args = []
     if mode == "rdma-cm":
@@ -74,11 +78,16 @@ def benchmark_args(mode, server, timeout_ms, verify, segment_bytes):
                      "--timeout-ms", str(timeout_ms)]
         if verify:
             mode_args.append("--verify")
-        if number("TP_AWARE", 0, 0, 1):
+        if number("COLD_START", 0, 0, 1):
+            mode_args.append("--cold-start")
+        if number("COMPACT_SYNC", 0, 0, 1):
+            mode_args.append("--compact-sync")
+        aware = variant["tp_aware"] if variant else number("TP_AWARE", 0, 0, 1)
+        if aware:
             mode_args.append("--tp-aware")
         if segment_bytes:
-            per_jetty = number("SEG_PRE_JETTY", 0, 0, 1)
-            token_mode = env("TOKEN_ID_MODE", "table")
+            per_jetty = variant["seg_pre_jetty"] if variant else number("SEG_PRE_JETTY", 0, 0, 1)
+            token_mode = variant["token_id_mode"] if variant else env("TOKEN_ID_MODE", "table")
             if token_mode not in ("table", "entry"):
                 raise ValueError("TOKEN_ID_MODE must be table or entry")
             if per_jetty:
@@ -189,8 +198,12 @@ def validate_result(mode, lines, count, verify):
             raise RuntimeError(f"{stage}: expected {count} successful Jetty operations, got {results}")
     if not any(row[0] == "batch_ready_us" and len(row) == 2 for row in fields):
         raise RuntimeError("missing original batch_ready_us timing row")
-    if verify and "URMA SEND/RECV verification passed" not in lines:
-        raise RuntimeError("URMA SEND/RECV verification did not pass")
+    result = parse_output("\n".join(lines))
+    errors = validate(result, count, verify, mode.removeprefix("urma-"))
+    if result["version"] != 2:
+        errors.append("Rebuild urma_cmtime for timing version 2")
+    if errors:
+        raise RuntimeError("; ".join(errors))
 
 
 def run_round(cmd, mode, server, count, port, timeout, wait_seconds, verify, log, peer, token):
@@ -255,7 +268,10 @@ def run_sweep(mode, role):
     sync_port = number("SYNC_PORT", {"rdma-cm": 29715, "rdma-tcp": 29615,
                        "urma-ub": 29515, "urma-tcp": 29415}[mode], 1, 65535)
     ub = mode == "urma-ub"
-    total = (last - first + 1) * repeat
+    matrix = mode.startswith("urma") and number("TP_MATRIX", 0, 0, 1)
+    if matrix and sync_mode != "tcp":
+        raise ValueError("TP_MATRIX requires TCP sweep synchronization")
+    total = (last - first + 1) * repeat * (6 if matrix else 1)
     cap = 4294967295 if ub else 65535
     base_id = number("BASE_JETTY_ID" if ub else "BASE_PORT", 21115 if ub else 18515, 1, cap)
     if base_id + first + total - 1 > cap:
@@ -273,16 +289,23 @@ def run_sweep(mode, role):
     default_dir = repo / "rdma-results" if mode.startswith("rdma") else Path.home() / "cmtime_out"
     out = Path(env("OUTDIR" if mode.startswith("rdma") else "LOGDIR", default_dir))
     out.mkdir(parents=True, exist_ok=True)
-    logfile = out / env("LOGFILE", env("LOGNAME", f"{mode}-{role}.log"))
-    def sweep_rounds(log, peer, reader):
+    default_log = f"{mode}-{role}.log"
+    logfile = out / env("LOGFILE", default_log if matrix else env("LOGNAME", default_log))
+    def sweep_rounds(log, peer, reader, run_id=None):
         index = 0
         for count in range(first, last + 1):
-            for iteration in range(1, repeat + 1):
+            rounds = ((r, case) for r in range(1, repeat + 1)
+                      for case in (cases(r) if matrix else [None]))
+            for iteration, variant in rounds:
                 identifier = base_id + first + index
                 token = f"{count} {iteration} {identifier}"
                 log(f"===== [{role}] 连接数={count} 第{iteration}/{repeat}轮 "
                     f"{'jetty' if ub else '端口'}={identifier} {time.strftime('%H:%M:%S')} =====")
-                cmd = round_command(base_cmd, mode, server, count, identifier, benchmark_host)
+                base = base_cmd
+                if variant:
+                    base, _ = benchmark_args(mode, server, timeout_ms, verify, variant["segment_bytes"], variant)
+                    log(f"matrix_round {run_id} {iteration} {case_name(variant)}")
+                cmd = round_command(base, mode, server, count, identifier, benchmark_host)
                 log(shlex.join(cmd))
                 if peer is not None and not server:
                     expect(reader, f"ready {token}")
@@ -291,6 +314,8 @@ def run_sweep(mode, role):
                     send(peer, f"done {token}")
                     expect(reader, f"done {token}")
                 log(f"----- [{role}] 连接数={count} 第{iteration}轮 ok -----")
+                if variant:
+                    log("matrix_ok")
                 index += 1
                 if index < total:
                     time.sleep(settle)
@@ -298,7 +323,7 @@ def run_sweep(mode, role):
                         time.sleep(cooldown)
         log(f"TOTAL={total} TOTAL_FAIL=0")
 
-    with logfile.open("w", encoding="utf-8", buffering=1) as stream:
+    with logfile.open("x" if matrix else "w", encoding="utf-8", buffering=1) as stream:
         def log(message):
             print(message, flush=True)
             print(message, file=stream)
@@ -306,12 +331,15 @@ def run_sweep(mode, role):
         log(f"MODE={mode} ROLE={role} COUNTS={first}..{last} REPEAT={repeat} LOG={logfile}")
         log("RESOURCES per_host: N business endpoints, N send queues, 1 shared receive queue, 1 shared completion queue")
         log(f"SETTLE={settle}s COOLDOWN={cooldown}s/{cooldown_every} VERIFY={int(verify)} SYNC_MODE={sync_mode}")
-        log(f"TP_AWARE={tp_aware} SEGMENT_BYTES={segment_bytes}")
-        if mode.startswith("urma"):
+        if matrix:
+            log("TP_MATRIX=1 layouts=none,shared4096,independent4096 token=table")
+        else:
+            log(f"TP_AWARE={tp_aware} SEGMENT_BYTES={segment_bytes}")
+        if mode.startswith("urma") and not matrix:
             log(f"SEG_PRE_JETTY={per_jetty} TOKEN_ID_MODE={token_mode}")
         elif mode == "rdma-tcp":
             log(f"SEG_PRE_QP={per_qp}")
-        else:
+        elif mode == "rdma-cm":
             log(f"CM_THREADS={cm_threads}")
         if sync_mode == "off":
             sweep_rounds(log, None, None)
@@ -328,9 +356,20 @@ def run_sweep(mode, role):
                         plan += f" {per_qp}"
                     elif mode == "rdma-cm":
                         plan += f" {cm_threads}"
+                    if mode.startswith("urma"):
+                        plan += f" cold={int('--cold-start' in base_cmd)} compact={int('--compact-sync' in base_cmd)}"
+                    if matrix:
+                        plan += " tp_matrix_v1"
                     send(peer, plan)
                     expect(reader, plan)
-                    sweep_rounds(log, peer, reader)
+                    run_id = None
+                    if matrix:
+                        if server:
+                            run_id = uuid.uuid4().hex
+                            send(peer, run_id)
+                        else:
+                            run_id = uuid.UUID(reader.readline(64).decode("ascii").strip()).hex
+                    sweep_rounds(log, peer, reader, run_id)
 
 
 def main():

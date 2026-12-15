@@ -89,6 +89,8 @@ static const char *const batch_name[] = {
 };
 
 struct batch_timing {
+    /* Adjacent windows share timestamps on the local monotonic clock. */
+    uint64_t created, segments_ready, ids_ready, bound;
     uint64_t duration[BATCH_STAGE_COUNT];
     bool attempted[BATCH_STAGE_COUNT];
 };
@@ -154,6 +156,27 @@ static void decode_id(const wire_id wire, urma_jetty_id_t *id)
     id->id = ntohl(fields[1]);
 }
 
+static bool exchange_descriptors(struct control *control, void *local, void *remote, size_t bytes,
+                                 bool compact, bool ok)
+{
+    if (!compact) {
+        return control_exchange(control, local, remote, bytes) == 0;
+    }
+    /* Even on failure both peers exchange the negotiated length. Never encode partial objects. */
+    if (!ok) {
+        memset(local, 0, bytes);
+    }
+    ((unsigned char *)local)[bytes] = ok;
+    if (control_exchange(control, local, remote, bytes + 1) != 0) {
+        return false;
+    }
+    if (((unsigned char *)remote)[bytes] != 1) {
+        fprintf(stderr, "Peer failed to prepare descriptors\n");
+        return false;
+    }
+    return ok;
+}
+
 static bool exchange_ids(struct control *control, struct connection *connections, uint32_t count,
                          wire_id *local, wire_id *remote)
 {
@@ -174,10 +197,10 @@ static bool exchange_ids(struct control *control, struct connection *connections
 }
 
 static bool exchange_segments(struct control *control, struct connection *connections, uint32_t count,
-                               void *local_buffer, void *remote_buffer)
+                               void *local_buffer, void *remote_buffer, bool compact, bool ok)
 {
     wire_segment *local = local_buffer, *remote = remote_buffer;
-    for (uint32_t i = 0; i < count; ++i) {
+    for (uint32_t i = 0; ok && i < count; ++i) {
         const urma_seg_t *s = &connections[i].local_segment->seg;
         uint32_t fields[] = {htonl(s->ubva.uasid), htonl((uint32_t)(s->ubva.va >> 32)),
             htonl((uint32_t)s->ubva.va), htonl((uint32_t)(s->len >> 32)), htonl((uint32_t)s->len),
@@ -185,7 +208,7 @@ static bool exchange_segments(struct control *control, struct connection *connec
         memcpy(local[i], s->ubva.eid.raw, URMA_EID_SIZE);
         memcpy(local[i] + URMA_EID_SIZE, fields, sizeof(fields));
     }
-    if (control_exchange(control, local, remote, count * sizeof(*local)) != 0) {
+    if (!exchange_descriptors(control, local, remote, count * sizeof(*local), compact, ok)) {
         return false;
     }
     for (uint32_t i = 0; i < count; ++i) {
@@ -203,10 +226,10 @@ static bool exchange_segments(struct control *control, struct connection *connec
 }
 
 static bool exchange_tps(struct control *control, struct connection *connections, uint32_t count,
-                         void *local_buffer, void *remote_buffer)
+                         void *local_buffer, void *remote_buffer, bool compact, bool ok)
 {
     wire_tp *local = local_buffer, *remote = remote_buffer;
-    for (uint32_t i = 0; i < count; ++i) {
+    for (uint32_t i = 0; ok && i < count; ++i) {
         uint64_t handle = connections[i].tp.tp_handle;
         connections[i].active.tp_handle = handle;
         connections[i].active.tp_attr.tx_psn = (uint32_t)random();
@@ -214,7 +237,7 @@ static bool exchange_tps(struct control *control, struct connection *connections
         local[i][1] = htonl((uint32_t)handle);
         local[i][2] = htonl(connections[i].active.tp_attr.tx_psn);
     }
-    if (control_exchange(control, local, remote, count * sizeof(*local)) != 0) {
+    if (!exchange_descriptors(control, local, remote, count * sizeof(*local), compact, ok)) {
         return false;
     }
     for (uint32_t i = 0; i < count; ++i) {
@@ -331,9 +354,6 @@ static urma_status_t run_operation(struct endpoint *ep, struct connection *conn,
     case BIND_JETTY:
         status = ep->tp_aware ? urma_bind_jetty_ex(conn->jetty, conn->target, &conn->active) :
                                urma_bind_jetty(conn->jetty, conn->target);
-        if (ep->tp_aware && status == URMA_EEXIST) {
-            status = URMA_SUCCESS;
-        }
         conn->bound = status == URMA_SUCCESS;
         return status;
     case UNBIND_JETTY:
@@ -526,16 +546,17 @@ static bool establish(struct control *control, struct endpoint *ep, struct conne
     if (!timed_phase(control, STAGE_CREATE, ok, timing, SYNC_CREATE)) {
         return false;
     }
+    timing->created = now_ns();
     if (ep->segment_bytes != 0) {
         ok = run_step(ep, connections, count, ALLOC_SEG_BUFFER, &stats[ALLOC_SEG_BUFFER], live_metrics) &&
              run_step(ep, connections, count, INIT_SEG_BUFFER, &stats[INIT_SEG_BUFFER], live_metrics) &&
              run_step(ep, connections, count, ALLOC_TOKEN_ID, &stats[ALLOC_TOKEN_ID], live_metrics) &&
              run_step(ep, connections, count, REGISTER_SEG, &stats[REGISTER_SEG], live_metrics);
-        if (!timed_phase(control, STAGE_REGISTER_SEG, ok, timing, SYNC_REGISTER_SEG)) {
+        if (!ep->compact_sync && !timed_phase(control, STAGE_REGISTER_SEG, ok, timing, SYNC_REGISTER_SEG)) {
             return false;
         }
         uint64_t start = now_ns();
-        ok = exchange_segments(control, connections, segment_count(ep, count), local, remote);
+        ok = exchange_segments(control, connections, segment_count(ep, count), local, remote, ep->compact_sync, ok);
         timing->duration[EXCHANGE_SEGMENTS] = now_ns() - start;
         timing->attempted[EXCHANGE_SEGMENTS] = true;
         if (!ok) {
@@ -546,9 +567,10 @@ static bool establish(struct control *control, struct endpoint *ep, struct conne
             return false;
         }
     }
-    uint64_t start = now_ns();
+    timing->segments_ready = ep->segment_bytes ? now_ns() : timing->created;
     *exchanged = exchange_ids(control, connections, count, local, remote);
-    *exchange_ns = now_ns() - start;
+    timing->ids_ready = now_ns();
+    *exchange_ns = timing->ids_ready - timing->segments_ready;
     if (!*exchanged) {
         return false;
     }
@@ -558,11 +580,11 @@ static bool establish(struct control *control, struct endpoint *ep, struct conne
 
     if (ep->tp_aware) {
         ok = run_step(ep, connections, count, GET_TP, &stats[GET_TP], live_metrics);
-        if (!timed_phase(control, STAGE_GET_TP, ok, timing, SYNC_GET_TP)) {
+        if (!ep->compact_sync && !timed_phase(control, STAGE_GET_TP, ok, timing, SYNC_GET_TP)) {
             return false;
         }
-        start = now_ns();
-        ok = exchange_tps(control, connections, count, local, remote);
+        uint64_t start = now_ns();
+        ok = exchange_tps(control, connections, count, local, remote, ep->compact_sync, ok);
         timing->duration[EXCHANGE_TPS] = now_ns() - start;
         timing->attempted[EXCHANGE_TPS] = true;
         if (!ok) {
@@ -574,12 +596,85 @@ static bool establish(struct control *control, struct endpoint *ep, struct conne
         return false;
     }
     ok = run_step(ep, connections, count, BIND_JETTY, &stats[BIND_JETTY], live_metrics);
-    return timed_phase(control, STAGE_BIND, ok, timing, SYNC_BIND_JETTY);
+    timing->bound = now_ns();
+    return control_phase(control, STAGE_BIND, ok);
 }
 
-bool run_round(struct control *control, struct endpoint *ep, uint32_t count, enum round_mode mode)
+static void verification_tag(unsigned char tag[4], uint32_t index, bool server)
 {
-    if (!token_timing_phase(mode == ROUND_WARMUP ? "warmup" : mode == ROUND_VERIFY ? "verify" : "measure")) {
+    tag[0] = (unsigned char)(1 + index % 127 + (server ? 128 : 0));
+    tag[1] = (unsigned char)(index >> 16);
+    tag[2] = (unsigned char)(index >> 8);
+    tag[3] = (unsigned char)index;
+}
+
+static bool verify_batch(struct control *control, struct endpoint *ep, struct connection *connections,
+                         uint32_t count)
+{
+    bool ok = token_timing_phase("verify") && endpoint_prepare_verify(ep, control->server);
+    unsigned char tag[4];
+    uint32_t length = ep->segment_bytes < sizeof(tag) ? ep->segment_bytes : sizeof(tag);
+    if (ok && length) {
+        for (uint32_t i = 0; i < count; ++i) {
+            struct connection *owner = &connections[ep->seg_pre_jetty ? i : 0];
+            size_t offset = ep->seg_pre_jetty ? 0 : (size_t)i * ep->segment_bytes;
+            verification_tag(tag, i, control->server);
+            memcpy((unsigned char *)owner->buffer + offset, tag, length);
+        }
+    }
+    if (!control_phase(control, STAGE_RECEIVE, ok)) {
+        return false;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        struct connection *conn = &connections[i];
+        if (length) {
+            struct connection *owner = &connections[ep->seg_pre_jetty ? i : 0];
+            size_t offset = ep->seg_pre_jetty ? 0 : (size_t)i * ep->segment_bytes;
+            verification_tag(tag, i, !control->server);
+            ok = endpoint_check_read(ep, conn->jetty, conn->target, owner->remote_segment,
+                                     owner->segment_descriptor.ubva.va + offset, tag, length,
+                                     control->timeout_ms);
+        } else {
+            ok = endpoint_post_receive(ep, conn->jetty);
+            if (!control_phase(control, STAGE_RECEIVE, ok)) {
+                return false;
+            }
+            ok = endpoint_check_message(ep, conn->jetty, conn->target, control->server,
+                                        control->timeout_ms);
+        }
+        if (!ok) {
+            fprintf(stderr, "Verification failed at connection %u\n", i + 1);
+        }
+        if (!control_phase(control, STAGE_VERIFY, ok)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void print_windows(const struct batch_timing *t, const struct step_stats *stats,
+                          uint64_t start, uint64_t end)
+{
+    uint64_t jetty = 0, segment = 0;
+    for (enum step step = CREATE_JETTY; step <= BIND_JETTY; ++step) {
+        if (segment_step(step)) {
+            segment += stats[step].sum;
+        } else {
+            jetty += stats[step].sum;
+        }
+    }
+    printf("stage_batch_ns create_path %" PRIu64 "\n", t->created - start);
+    printf("stage_batch_ns segment_path %" PRIu64 "\n", t->segments_ready - t->created);
+    printf("stage_batch_ns tp_path %" PRIu64 "\n", end - t->ids_ready);
+    printf("stage_batch_ns tp_pre_confirm %" PRIu64 "\n", t->bound - t->ids_ready);
+    printf("stage_batch_ns jetty_local %" PRIu64 "\n", jetty);
+    printf("stage_batch_ns segment_local %" PRIu64 "\n", segment);
+    printf("stage_batch_ns setup_local %" PRIu64 "\n", jetty + segment);
+}
+
+bool run_round(struct control *control, struct endpoint *ep, uint32_t count, enum round_mode mode, bool verify)
+{
+    if (!token_timing_phase(mode == ROUND_WARMUP ? "warmup" : "measure")) {
         return false;
     }
     bool live_metrics = mode == ROUND_MEASURE_LIVE;
@@ -592,8 +687,8 @@ bool run_round(struct control *control, struct endpoint *ep, uint32_t count, enu
     }
     struct connection *connections = calloc(count, sizeof(*connections));
     /* Reuse scratch storage for ID, segment and TP exchanges. */
-    wire_id *local = calloc(count, sizeof(wire_segment));
-    wire_id *remote = calloc(count, sizeof(wire_segment));
+    wire_id *local = calloc(1, (size_t)count * sizeof(wire_segment) + 1);
+    wire_id *remote = calloc(1, (size_t)count * sizeof(wire_segment) + 1);
     /* One series per phase, plus the sum of enabled setup calls per connection. */
     uint64_t *samples = measured ? calloc((size_t)(STEP_COUNT + 1 + trace_api) * count, sizeof(*samples)) : NULL;
     bool segment_fits = ep->seg_pre_jetty || ep->segment_bytes == 0 ||
@@ -620,7 +715,12 @@ bool run_round(struct control *control, struct endpoint *ep, uint32_t count, enu
         uint64_t start = now_ns();
         bool ready = establish(control, ep, connections, count, local, remote,
                                stats, &exchange_ns, &exchanged, live_metrics, &timing);
-        uint64_t ready_ns = now_ns() - start;
+        uint64_t end = now_ns();
+        uint64_t ready_ns = end - start;
+        if (timing.bound) {
+            timing.duration[SYNC_BIND_JETTY] = end - timing.bound;
+            timing.attempted[SYNC_BIND_JETTY] = true;
+        }
         ok = ready;
         if (live_metrics && ready) {
             printf("live batch_ready connections=%u total_us=%.3f", count, ready_ns / 1000.0);
@@ -630,15 +730,8 @@ bool run_round(struct control *control, struct endpoint *ep, uint32_t count, enu
             printf("\n");
         }
 
-        if (ok && mode == ROUND_VERIFY) {
-            struct connection *conn = &connections[0];
-            ok = endpoint_post_receive(ep, conn->jetty, control->server);
-            ok = control_phase(control, STAGE_RECEIVE, ok);
-            if (ok) {
-                ok = endpoint_check_message(ep, conn->jetty, conn->target, control->server,
-                                            control->timeout_ms);
-                ok = control_phase(control, STAGE_VERIFY, ok);
-            }
+        if (ok && verify) {
+            ok = verify_batch(control, ep, connections, count);
         }
 
         bool unbound = run_step(ep, connections, count, UNBIND_JETTY, &stats[UNBIND_JETTY], live_metrics);
@@ -664,20 +757,29 @@ bool run_round(struct control *control, struct endpoint *ep, uint32_t count, enu
             printf("control_exchange_plan exchange_ids_bytes=%zu exchange_segments_bytes=%zu"
                    " exchange_tps_bytes=%zu ub_chunk_bytes=%u request_reply_window=1\n",
                    (size_t)count * sizeof(wire_id),
-                   ep->segment_bytes ? (size_t)segment_count(ep, count) * sizeof(wire_segment) : 0,
-                   ep->tp_aware ? (size_t)count * sizeof(wire_tp) : 0,
+                   ep->segment_bytes ? (size_t)segment_count(ep, count) * sizeof(wire_segment) + ep->compact_sync : 0,
+                   ep->tp_aware ? (size_t)count * sizeof(wire_tp) + ep->compact_sync : 0,
                    control->protocol == CONTROL_UB ? CONTROL_UB_CHUNK_BYTES : 0);
-            printf("timing_begin version=1 stack=urma mode=%s role=%s group=rc_rtp connections=%u"
+            printf("timing_begin version=2 stack=urma mode=%s role=%s group=rc_rtp connections=%u"
                    " tp_aware=%u segment_bytes=%u shared_receive=1 threads=1"
-                   " seg_pre_jetty=%u token_id_mode=%s\n",
+                   " seg_pre_jetty=%u token_id_mode=%s verify=%u live_metrics=%u compact_sync=%u cold_start=%u\n",
                    control->protocol == CONTROL_UB ? "ub" : "tcp",
                    control->server ? "server" : "client", count, ep->tp_aware, ep->segment_bytes,
-                   ep->seg_pre_jetty, token_id_mode(ep->segment_bytes, ep->token_id_entry));
+                   ep->seg_pre_jetty, token_id_mode(ep->segment_bytes, ep->token_id_entry), verify, live_metrics,
+                   ep->compact_sync, ep->cold_start_ns != 0);
+            if (ok && verify) {
+                printf("verification_passed method=%s connections=%u\n",
+                       ep->segment_bytes ? "read" : "send_recv", count);
+            }
             print_stats(ep, stats, count, exchange_ns, exchanged, ready_ns, ready);
             if (exchanged) {
                 printf("stage_batch_ns exchange_ids %" PRIu64 "\n", exchange_ns);
             }
             if (ready) {
+                print_windows(&timing, stats, start, end);
+                if (ep->cold_start_ns) {
+                    printf("stage_batch_ns startup_to_ready %" PRIu64 "\n", end - ep->cold_start_ns);
+                }
                 printf("stage_batch_ns batch_ready %" PRIu64 "\n", ready_ns);
             }
             for (enum batch_stage stage = EXCHANGE_SEGMENTS; stage < BATCH_STAGE_COUNT; ++stage) {
